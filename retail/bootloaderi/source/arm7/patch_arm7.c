@@ -402,7 +402,7 @@ static void patchMirrorCheck(const tNDSHeader* ndsHeader, const module_params_t*
 	dbg_printf("\n\n");
 }
 
-bool hasVramWifiBinary = false;
+/* bool hasVramWifiBinary = false;
 static void patchVramWifiBinaryLoad(const cardengineArm7* ce7, const tNDSHeader* ndsHeader, const module_params_t* moduleParams) {
 	if (ndsHeader->unitCode > 0 || moduleParams->sdk_version < 0x2008000) return;
 
@@ -436,7 +436,7 @@ static void patchVramWifiBinaryLoad(const cardengineArm7* ce7, const tNDSHeader*
 			break;
 		}
 	}
-}
+} */
 
 static void patchSleepMode(const tNDSHeader* ndsHeader) {
 	// Sleep
@@ -843,7 +843,7 @@ u32 patchCardNdsArm7(
 	if (a7GetReloc(ndsHeader, moduleParams)) {
 		patchSleepInputWrite(ce7, ndsHeader, moduleParams, buttonsRemapped);
 		patchMirrorCheck(ndsHeader, moduleParams);
-		patchVramWifiBinaryLoad(ce7, ndsHeader, moduleParams);
+		// patchVramWifiBinaryLoad(ce7, ndsHeader, moduleParams);
 		u32 saveResult = 0;
 		// Save Relocation Switch
 		// Only when saveRelocation is turning off(FLASE) and GameCodeMatch is matching(TRUE),

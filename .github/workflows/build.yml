@@ -31,6 +31,8 @@ jobs:
           sudo gcc lzss.c -o /usr/local/bin/lzss
       - name: Setup environment
         run: git config --global safe.directory '*'
+      - name: Apply recorder patch
+        run: git apply mpds-recorder.patch
       - name: Build nightly
         if: ${{ !startsWith(github.ref, 'refs/tags') }}
         run: make package-nightly

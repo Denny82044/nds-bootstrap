@@ -1,0 +1,265 @@
+diff --git a/retail/bootloaderi/source/arm7/hook_arm9.c b/retail/bootloaderi/source/arm7/hook_arm9.c
+index f8e2dcb..6a35628 100644
+--- a/retail/bootloaderi/source/arm7/hook_arm9.c
++++ b/retail/bootloaderi/source/arm7/hook_arm9.c
+@@ -1,3 +1,4 @@
++#include "mpds_record.h"
+ #include <stdio.h>
+ #include <nds/ndstypes.h>
+ #include <nds/system.h>
+@@ -367,6 +368,10 @@ int hookNdsRetailArm9(
+ 				}
+ 			}
+ 			ce9->romLocation = ce9->cacheAddress;
++			// Leave the top of extra RAM free for the Mario Party DS recorder
++			if (consoleModel > 0 && ndsHeader->romversion == 2 && strncmp(romTid, "A8TE", 4) == 0 && size > MPDS_CACHE_CUT) {
++				size -= MPDS_CACHE_CUT;
++			}
+ 			ce9->cacheSlots = size/cacheBlockSize;
+ 		}
+ 		if (dataToPreloadFound(ndsHeader)) {
+diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
+index defdb72..09a4d80 100644
+--- a/retail/cardenginei/arm7/source/cardengine.c
++++ b/retail/cardenginei/arm7/source/cardengine.c
+@@ -1820,6 +1820,72 @@ void myIrqHandlerFIFO(void) {
+ }
+ 
+ 
++#ifndef TWLSDK
++#include "mpds_record.h"
++
++static u32 mpdsHead = 0;   // next ring slot
++static u32 mpdsCount = 0;  // frames held
++
++static void mpdsShrink(const vu32* tag) {
++	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
++	for (int i = 0; i < 8; i++) ((u32*)record)[i] = tag[i];
++	u8* out = record + 32;
++	const vu16* src = (vu16*)0x06000000;
++	for (int y = 0; y < MPDS_HEIGHT; y++) {
++		for (int x = 0; x < MPDS_WIDTH; x += 2) {
++			u32 byte = 0;
++			for (int i = 0; i < 2; i++) {
++				const u32 c = src[(y * 512) + ((x + i) * 2)];
++				const u32 grey = (((c & 31) * 2) + (((c >> 5) & 31) * 5) + ((c >> 10) & 31)) >> 4;
++				byte |= grey << (i * 4);
++			}
++			*out++ = byte;
++		}
++	}
++	mpdsHead = (mpdsHead + 1) % MPDS_FRAMES;
++	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
++}
++
++// reason: 1 = saw the second fade, 2 = the minigame unloaded first
++static bool mpdsSave(u32 reason) {
++	if (!tryLockMutex(&saveMutex)) return false;
++	driveInitialize();
++	u32* header = (u32*)MPDS_RING;
++	header[0] = 0x3156504D; // "MPV1"
++	header[1] = mpdsCount;
++	header[2] = (mpdsCount == MPDS_FRAMES) ? mpdsHead : 0; // oldest frame
++	header[3] = reason;
++	for (int i = 4; i < 8; i++) header[i] = 0;
++	fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32 + (mpdsCount * MPDS_RECORD));
++	mpdsCount = 0;
++	mpdsHead = 0;
++	unlockMutex(&saveMutex);
++	IPC_SendSync(MPDS_IPC_SAVED);
++	return true;
++}
++
++static void mpdsService(void) {
++	if (*(u32*)ndsHeader->gameCode != 0x45543841 /* "A8TE" */ || ndsHeader->romversion != 2) return;
++
++	vu32* tag = (vu32*)(0x06000000 + MPDS_TAG_OFF);
++	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
++		if (tag[0] == MPDS_TAG_FRAME) {
++			if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
++			mpdsShrink(tag);
++			tag[0] = 0;
++		} else if (tag[0] == MPDS_TAG_STOP) {
++			if (!mpdsCount || mpdsSave(1)) tag[0] = 0; // else retry next vblank
++			return;
++		}
++	}
++	if (MPDS_OVERLAY_LOADED()) {
++		IPC_SendSync(MPDS_IPC_FRAME);
++	} else if (mpdsCount) {
++		mpdsSave(2);
++	}
++}
++#endif
++
+ void myIrqHandlerVBlank(void) {
+   while (1) {
+ 	#ifdef DEBUG		
+@@ -1917,6 +1983,10 @@ void myIrqHandlerVBlank(void) {
+ 	}
+ #endif */
+ 
++#ifndef TWLSDK
++	mpdsService();
++#endif
++
+ 	if ((0 == (REG_KEYINPUT & igmHotkey) && 0 == (REG_EXTKEYINPUT & (((igmHotkey >> 10) & 3) | ((igmHotkey >> 6) & 0xC0))) && (valueBits & igmAccessible) && !wifiIrq) /* || returnToMenu */ || sharedAddr[5] == 0x4C4D4749 /* IGML */) {
+ 		if (tryLockMutex(&saveMutex)) {
+ #ifdef TWLSDK
+diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
+index 24c8b33..d8f7805 100644
+--- a/retail/cardenginei/arm9/source/cardengine.c
++++ b/retail/cardenginei/arm9/source/cardengine.c
+@@ -1615,6 +1615,101 @@ void myIrqHandlerVcount(void) {
+ }
+ 
+ //---------------------------------------------------------------------------------
++#if !defined(TWLSDK) && !defined(DLDI) && !defined(GSDD)
++#define MPDS_RECORDER
++#include "mpds_record.h"
++
++#define MPDS_VRAMCNT_C    (*(vu8*)0x04000242)
++#define MPDS_DISPCAPCNT   (*(vu32*)0x04000064)
++#define MPDS_BRIGHT_MAIN  (*(vu16*)0x0400006C)
++#define MPDS_BRIGHT_SUB   (*(vu16*)0x0400106C)
++#define MPDS_POWCNT1      (*(vu16*)0x04000304)
++#define MPDS_TAG          ((vu32*)(0x06840000 + MPDS_TAG_OFF))
++#define MPDS_IS_BLACK(b)  (((b) >> 14) == 2 && ((b) & 31) >= 16)
++
++enum { MPDS_WAITING, MPDS_RECORDING, MPDS_SAVING, MPDS_DONE };
++
++static u8 mpdsState = MPDS_WAITING;
++static u8 mpdsPhase = 0;       // a frame takes 3 vblanks: capture, hand over, shrink
++static u32 mpdsVblank = 0;
++static u32 mpdsFrameNo = 0;
++static u32 mpdsPresses = 0;
++
++// The extra RAM must exist and the ROM cache must end below the ring
++static bool mpdsRamFree(void) {
++	return ce9->consoleModel > 0 && ce9->cacheSlots > 0
++		&& ce9->cacheAddress + (ce9->cacheSlots * ce9->cacheBlockSize) <= MPDS_RING;
++}
++
++static void mpdsSendTag(u32 tag, u32 score, u32 latched) {
++	MPDS_TAG[1] = mpdsFrameNo++;
++	MPDS_TAG[2] = mpdsVblank;
++	MPDS_TAG[3] = score;
++	MPDS_TAG[4] = latched;
++	MPDS_TAG[5] = *(vu16*)0x0200253E;
++	MPDS_TAG[6] = mpdsPresses;
++	MPDS_TAG[7] = 0;
++	MPDS_TAG[0] = tag;
++	mpdsPresses = 0;
++	MPDS_VRAMCNT_C = 0x82; // ARM7
++}
++
++static void mpdsFrame(void) {
++	const u32 work = *(vu32*)0x0215F0A0;
++	if (work < 0x02000000 || work >= 0x023FF000 || (work & 3)) return;
++	const u16 score = *(vu16*)(work + 0x200);
++	const u16 latched = *(vu16*)(work + 0x202);
++
++	if (mpdsState == MPDS_WAITING || mpdsState == MPDS_DONE) {
++		// Start when the gameplay screens are up (engine B on top) with no score yet
++		if (score == 0 && latched == 0 && !(MPDS_POWCNT1 & BIT(15))
++		 && !(MPDS_VRAMCNT_C & 0x80) && mpdsRamFree()) {
++			mpdsState = MPDS_RECORDING;
++			mpdsPhase = 0;
++			mpdsVblank = 0;
++			mpdsFrameNo = 0;
++			mpdsPresses = 0;
++		} else {
++			return;
++		}
++	}
++	if (mpdsState != MPDS_RECORDING) return;
++
++	mpdsVblank++;
++	mpdsPresses += *(vu8*)0x02002544;
++
++	// The second fade: both screens black after the score is in
++	const bool stop = latched != 0 && MPDS_IS_BLACK(MPDS_BRIGHT_MAIN) && MPDS_IS_BLACK(MPDS_BRIGHT_SUB);
++
++	if (mpdsPhase == 0) {
++		if (MPDS_VRAMCNT_C == 0x82 || !(MPDS_VRAMCNT_C & 0x80)) {
++			MPDS_VRAMCNT_C = 0x80; // LCDC
++		}
++		if (MPDS_VRAMCNT_C != 0x80 || (MPDS_DISPCAPCNT & BIT(31))) return; // busy, try next vblank
++		if (stop) {
++			mpdsSendTag(MPDS_TAG_STOP, score, latched);
++			mpdsState = MPDS_SAVING;
++			return;
++		}
++		// 256x192 of what engine A shows, into bank C
++		MPDS_DISPCAPCNT = BIT(31) | (3 << 20) | (2 << 16);
++		mpdsPhase = 1;
++	} else if (mpdsPhase == 1) {
++		if (MPDS_DISPCAPCNT & BIT(31)) return;
++		if (MPDS_VRAMCNT_C == 0x80) mpdsSendTag(MPDS_TAG_FRAME, score, latched);
++		mpdsPhase = 2;
++	} else {
++		mpdsPhase = 0;
++	}
++}
++
++static void mpdsSaved(void) {
++	if (mpdsState != MPDS_SAVING && mpdsState != MPDS_RECORDING) return;
++	if (MPDS_VRAMCNT_C == 0x80 || MPDS_VRAMCNT_C == 0x82) MPDS_VRAMCNT_C = 0;
++	mpdsState = MPDS_DONE;
++}
++#endif
++
+ void myIrqHandlerIPC(void) {
+ //---------------------------------------------------------------------------------
+ 	#ifdef DEBUG
+@@ -1705,6 +1800,14 @@ void myIrqHandlerIPC(void) {
+ 		case 0x9:
+ 			inGameMenu((s32*)0);
+ 			break;
++	#ifdef MPDS_RECORDER
++		case MPDS_IPC_FRAME:
++			mpdsFrame();
++			break;
++		case MPDS_IPC_SAVED:
++			mpdsSaved();
++			break;
++	#endif
+ 	}
+ 
+ 	if (sharedAddr[4] == 0x57534352) {
+diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
+new file mode 100644
+index 0000000..8d1e0fa
+--- /dev/null
++++ b/retail/common/include/mpds_record.h
+@@ -0,0 +1,30 @@
++#ifndef MPDS_RECORD_H
++#define MPDS_RECORD_H
++
++// Records the bottom screen of Mario Party DS (USA Rev 2) "Get the Lead Out".
++// ARM9: screen capture into VRAM bank C. ARM7: shrink into a ring in extra RAM,
++// then write the ring over screenshots.tar once both screens are black.
++
++#define MPDS_IPC_FRAME   0xA   // ARM7 -> ARM9: one frame has passed
++#define MPDS_IPC_SAVED   0xB   // ARM7 -> ARM9: file written
++
++#define MPDS_TAG_FRAME   0x4D524601
++#define MPDS_TAG_STOP    0x4D524602
++#define MPDS_TAG_OFF     0x18000     // in bank C, after the 256x192 capture
++
++#define MPDS_CACHE_CUT   0x800000    // taken from the ROM cache for this game only
++#define MPDS_RING        0x0D800000
++#define MPDS_WIDTH       128
++#define MPDS_HEIGHT      96
++#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey
++#define MPDS_RECORD      (32 + MPDS_PIXELS)
++#define MPDS_FRAMES      800         // 40 s at 20 fps, fits screenshots.tar
++
++// tag words: 0 tag, 1 frame number, 2 vblank number, 3 score, 4 latched score,
++//            5 live CPS, 6 presses since the previous frame (1080Hz mod), 7 spare
++
++#define MPDS_OVERLAY_LOADED() (*(vu32*)0x0215C260 == 0xE24DD008 \
++                            && *(vu32*)0x0215C660 == 0x13A0000C \
++                            && *(vu32*)0x0215D660 == 0x0215EFC0)
++
++#endif

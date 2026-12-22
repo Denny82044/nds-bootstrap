@@ -37,10 +37,10 @@ index bebffa7..b43d6d6 100644
  	if ((strncmp(romTid, "UBR", 3) == 0 && consoleModel>0)
  	|| (strncmp(romTid, "KPP", 3) == 0 && consoleModel>0)
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..79ce6ce 100644
+index defdb72..580f6db 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,87 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,115 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -49,6 +49,23 @@ index defdb72..79ce6ce 100644
 +
 +static u32 mpdsHead = 0;   // next ring slot
 +static u32 mpdsCount = 0;  // frames held
++static u32 mpdsPings = 0;  // vblanks with the minigame loaded
++static u32 mpdsTags = 0;   // frames or requests received from the ARM9
++
++// Proof that this build is running, and how far it got
++static bool mpdsHeartbeat(u32 stage) {
++	static u32 info[8];
++	info[0] = 0x4248504D; // "MPHB"
++	info[1] = stage;      // 1 = minigame loaded, 2 = it closed with nothing recorded
++	info[2] = mpdsPings;
++	info[3] = mpdsTags;
++	info[4] = *(vu32*)0x0215F0A0;
++	if (!tryLockMutex(&saveMutex)) return false;
++	driveInitialize();
++	fileWrite((char*)info, &screenshotFile, 0, sizeof(info));
++	unlockMutex(&saveMutex);
++	return true;
++}
 +
 +static void mpdsShrink(const vu32* tag) {
 +	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
@@ -70,7 +87,7 @@ index defdb72..79ce6ce 100644
 +	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
 +
-+// reason: 1 = saw the second fade, 2 = the minigame unloaded first
++// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
 +static bool mpdsSave(u32 reason) {
 +	if (!tryLockMutex(&saveMutex)) return false;
 +	driveInitialize();
@@ -105,6 +122,7 @@ index defdb72..79ce6ce 100644
 +	vu32* tag = (vu32*)(0x06000000 + MPDS_TAG_OFF);
 +	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
 +		if (tag[0] == MPDS_TAG_FRAME) {
++			mpdsTags++;
 +			if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
 +			mpdsShrink(tag);
 +			tag[0] = 0;
@@ -113,14 +131,24 @@ index defdb72..79ce6ce 100644
 +			tag[0] = 0;
 +			return;
 +		} else if (tag[0] == MPDS_TAG_STOP) {
-+			if (!mpdsCount || mpdsSave(1)) tag[0] = 0; // else retry next vblank
++			if (!mpdsCount || mpdsSave(tag[7])) tag[0] = 0; // else retry next vblank
 +			return;
 +		}
 +	}
++	static bool announced = false;
 +	if (MPDS_OVERLAY_LOADED()) {
++		mpdsPings++;
++		if (!announced) announced = mpdsHeartbeat(1);
 +		IPC_SendSync(MPDS_IPC_FRAME);
-+	} else if (mpdsCount) {
-+		mpdsSave(2);
++	} else {
++		if (mpdsCount) {
++			mpdsSave(2);
++		} else if (mpdsPings && !mpdsTags) {
++			if (!mpdsHeartbeat(2)) return;
++		}
++		mpdsPings = 0;
++		mpdsTags = 0;
++		announced = false;
 +	}
 +}
 +#endif
@@ -128,7 +156,7 @@ index defdb72..79ce6ce 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +1998,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2026,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -140,10 +168,10 @@ index defdb72..79ce6ce 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..77b5cc6 100644
+index 24c8b33..b3e2baf 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
-@@ -1615,6 +1615,116 @@ void myIrqHandlerVcount(void) {
+@@ -1615,6 +1615,127 @@ void myIrqHandlerVcount(void) {
  }
  
  //---------------------------------------------------------------------------------
@@ -167,6 +195,8 @@ index 24c8b33..77b5cc6 100644
 +static u32 mpdsFrameNo = 0;
 +static u32 mpdsPresses = 0;
 +static bool mpdsReported = false;
++static bool mpdsSawBlack = false;  // second fade seen, waiting to hand over
++static u32 mpdsScored = 0;         // vblanks since the score came in
 +
 +// The extra RAM must exist and the ROM cache must end below the ring
 +static bool mpdsRamFree(void) {
@@ -174,14 +204,14 @@ index 24c8b33..77b5cc6 100644
 +		&& ce9->cacheAddress + (ce9->cacheSlots * ce9->cacheBlockSize) <= MPDS_RING;
 +}
 +
-+static void mpdsSendTag(u32 tag, u32 score, u32 latched) {
++static void mpdsSendTag(u32 tag, u32 score, u32 latched, u32 extra) {
 +	MPDS_TAG[1] = mpdsFrameNo++;
 +	MPDS_TAG[2] = mpdsVblank;
 +	MPDS_TAG[3] = score;
 +	MPDS_TAG[4] = latched;
 +	MPDS_TAG[5] = *(vu16*)0x0200253E;
 +	MPDS_TAG[6] = mpdsPresses;
-+	MPDS_TAG[7] = 0;
++	MPDS_TAG[7] = extra;
 +	MPDS_TAG[0] = tag;
 +	mpdsPresses = 0;
 +	MPDS_VRAMCNT_C = 0x82; // ARM7
@@ -216,6 +246,8 @@ index 24c8b33..77b5cc6 100644
 +			mpdsVblank = 0;
 +			mpdsFrameNo = 0;
 +			mpdsPresses = 0;
++			mpdsSawBlack = false;
++			mpdsScored = 0;
 +		} else {
 +			return;
 +		}
@@ -225,8 +257,15 @@ index 24c8b33..77b5cc6 100644
 +	mpdsVblank++;
 +	mpdsPresses += *(vu8*)0x02002544;
 +
-+	// The second fade: both screens black after the score is in
-+	const bool stop = latched != 0 && MPDS_IS_BLACK(MPDS_BRIGHT_MAIN) && MPDS_IS_BLACK(MPDS_BRIGHT_SUB);
++	// The second fade: both screens black after the score is in. Remembered, since
++	// we can only act on it every third vblank.
++	const u16 brightMain = MPDS_BRIGHT_MAIN;
++	const u16 brightSub = MPDS_BRIGHT_SUB;
++	if (latched != 0) {
++		mpdsScored++;
++		if (MPDS_IS_BLACK(brightMain) && MPDS_IS_BLACK(brightSub)) mpdsSawBlack = true;
++	}
++	const bool stop = mpdsSawBlack || mpdsScored >= MPDS_TIMEOUT;
 +
 +	if (mpdsPhase == 0) {
 +		if (MPDS_VRAMCNT_C == 0x82 || !(MPDS_VRAMCNT_C & 0x80)) {
@@ -234,7 +273,7 @@ index 24c8b33..77b5cc6 100644
 +		}
 +		if (MPDS_VRAMCNT_C != 0x80 || (MPDS_DISPCAPCNT & BIT(31))) return; // busy, try next vblank
 +		if (stop) {
-+			mpdsSendTag(MPDS_TAG_STOP, score, latched);
++			mpdsSendTag(MPDS_TAG_STOP, score, latched, mpdsSawBlack ? 1 : 3);
 +			mpdsState = MPDS_SAVING;
 +			return;
 +		}
@@ -243,7 +282,7 @@ index 24c8b33..77b5cc6 100644
 +		mpdsPhase = 1;
 +	} else if (mpdsPhase == 1) {
 +		if (MPDS_DISPCAPCNT & BIT(31)) return;
-+		if (MPDS_VRAMCNT_C == 0x80) mpdsSendTag(MPDS_TAG_FRAME, score, latched);
++		if (MPDS_VRAMCNT_C == 0x80) mpdsSendTag(MPDS_TAG_FRAME, score, latched, brightMain | (brightSub << 16));
 +		mpdsPhase = 2;
 +	} else {
 +		mpdsPhase = 0;
@@ -260,7 +299,7 @@ index 24c8b33..77b5cc6 100644
  void myIrqHandlerIPC(void) {
  //---------------------------------------------------------------------------------
  	#ifdef DEBUG
-@@ -1705,6 +1815,14 @@ void myIrqHandlerIPC(void) {
+@@ -1705,6 +1826,14 @@ void myIrqHandlerIPC(void) {
  		case 0x9:
  			inGameMenu((s32*)0);
  			break;
@@ -277,10 +316,10 @@ index 24c8b33..77b5cc6 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..19e1115
+index 0000000..aef9f37
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,33 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -303,9 +342,11 @@ index 0000000..19e1115
 +#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey
 +#define MPDS_RECORD      (32 + MPDS_PIXELS)
 +#define MPDS_FRAMES      800         // 40 s at 20 fps, fits screenshots.tar
++#define MPDS_TIMEOUT     (60 * 25)   // vblanks after the score: save even with no second fade
 +
 +// tag words: 0 tag, 1 frame number, 2 vblank number, 3 score, 4 latched score,
-+//            5 live CPS, 6 presses since the previous frame (1080Hz mod), 7 spare
++//            5 live CPS, 6 presses since the previous frame (1080Hz mod),
++//            7 brightness registers main | sub << 16 (STOP tag: why it stopped)
 +
 +#define MPDS_OVERLAY_LOADED() (*(vu32*)0x0215C260 == 0xE24DD008 \
 +                            && *(vu32*)0x0215C660 == 0x13A0000C \

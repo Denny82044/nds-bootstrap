@@ -1,46 +1,8 @@
-diff --git a/retail/bootloaderi/source/arm7/hook_arm9.c b/retail/bootloaderi/source/arm7/hook_arm9.c
-index f8e2dcb..6a35628 100644
---- a/retail/bootloaderi/source/arm7/hook_arm9.c
-+++ b/retail/bootloaderi/source/arm7/hook_arm9.c
-@@ -1,3 +1,4 @@
-+#include "mpds_record.h"
- #include <stdio.h>
- #include <nds/ndstypes.h>
- #include <nds/system.h>
-@@ -367,6 +368,10 @@ int hookNdsRetailArm9(
- 				}
- 			}
- 			ce9->romLocation = ce9->cacheAddress;
-+			// Leave the top of extra RAM free for the Mario Party DS recorder
-+			if (consoleModel > 0 && ndsHeader->romversion == 2 && strncmp(romTid, "A8TE", 4) == 0 && size > MPDS_CACHE_CUT) {
-+				size -= MPDS_CACHE_CUT;
-+			}
- 			ce9->cacheSlots = size/cacheBlockSize;
- 		}
- 		if (dataToPreloadFound(ndsHeader)) {
-diff --git a/retail/bootloaderi/source/arm7/main.arm7.c b/retail/bootloaderi/source/arm7/main.arm7.c
-index bebffa7..b43d6d6 100644
---- a/retail/bootloaderi/source/arm7/main.arm7.c
-+++ b/retail/bootloaderi/source/arm7/main.arm7.c
-@@ -891,6 +891,13 @@ static bool isROMLoadableInRAM(const tDSiHeader* dsiHeader, const tNDSHeader* nd
- 	dbg_printf(romTid);
- 	dbg_printf("\n");*/
- 
-+	// Mario Party DS recorder needs the top of extra RAM, so this game must be
-+	// cached from SD (with a smaller cache) and not loaded whole into RAM
-+	if (consoleModel > 0 && ndsHeader->romversion == 2 && strncmp(romTid, "A8TE", 4) == 0) {
-+		sharedWramEnabled = false;
-+		return false;
-+	}
-+
- 	bool res = false;
- 	if ((strncmp(romTid, "UBR", 3) == 0 && consoleModel>0)
- 	|| (strncmp(romTid, "KPP", 3) == 0 && consoleModel>0)
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..e200aef 100644
+index defdb72..1ebe13b 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,115 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,113 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -51,21 +13,6 @@ index defdb72..e200aef 100644
 +static u32 mpdsCount = 0;  // frames held
 +static u32 mpdsPings = 0;  // vblanks with the minigame loaded
 +static u32 mpdsTags = 0;   // frames or requests received from the ARM9
-+
-+// Proof that this build is running, and how far it got
-+static bool mpdsHeartbeat(u32 stage) {
-+	static u32 info[8];
-+	info[0] = 0x4248504D; // "MPHB"
-+	info[1] = stage;      // 1 = minigame loaded, 2 = it closed with nothing recorded
-+	info[2] = mpdsPings;
-+	info[3] = mpdsTags;
-+	info[4] = *(vu32*)0x0215F0A0;
-+	if (!tryLockMutex(&saveMutex)) return false;
-+	driveInitialize();
-+	fileWrite((char*)info, &screenshotFile, 0, sizeof(info));
-+	unlockMutex(&saveMutex);
-+	return true;
-+}
 +
 +static void mpdsShrink(const vu32* tag) {
 +	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
@@ -87,21 +34,38 @@ index defdb72..e200aef 100644
 +	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
 +
-+// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
-+static void mpdsSave(u32 reason) {
++static u32 mpdsSaveSize = 0;  // non-zero while writing
++static u32 mpdsSaveDone = 0;
++
++// Write a little each vblank so nothing stalls. The header goes last.
++static void mpdsWriteChunk(void) {
 +	if (!tryLockMutex(&saveMutex)) return;
 +	driveInitialize();
++	if (mpdsSaveDone < mpdsSaveSize) {
++		u32 len = mpdsSaveSize - mpdsSaveDone;
++		if (len > MPDS_CHUNK) len = MPDS_CHUNK;
++		fileWrite((char*)(MPDS_RING + mpdsSaveDone), &screenshotFile, mpdsSaveDone, len);
++		mpdsSaveDone += len;
++	} else {
++		fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32);
++		mpdsSaveSize = 0;
++		mpdsCount = 0;
++		mpdsHead = 0;
++	}
++	unlockMutex(&saveMutex);
++}
++
++// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
++static void mpdsSave(u32 reason) {
 +	u32* header = (u32*)MPDS_RING;
 +	header[0] = 0x3156504D; // "MPV1"
 +	header[1] = mpdsCount;
 +	header[2] = (mpdsCount == MPDS_FRAMES) ? mpdsHead : 0; // oldest frame
 +	header[3] = reason;
 +	for (int i = 4; i < 8; i++) header[i] = 0;
-+	fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32 + (mpdsCount * MPDS_RECORD));
-+	mpdsCount = 0;
-+	mpdsHead = 0;
-+	unlockMutex(&saveMutex);
-+	IPC_SendSync(MPDS_IPC_SAVED);
++	mpdsSaveDone = 32;
++	mpdsSaveSize = 32 + (mpdsCount * MPDS_RECORD);
++	IPC_SendSync(MPDS_IPC_SAVED); // bank C is not needed any more
 +}
 +
 +static void mpdsReport(const vu32* tag) {
@@ -116,39 +80,35 @@ index defdb72..e200aef 100644
 +}
 +
 +static void mpdsService(void) {
-+	if (*(u32*)ndsHeader->gameCode != 0x45543841 /* "A8TE" */ || ndsHeader->romversion != 2) return;
++	if (*(u32*)ndsHeader->gameCode != 0x45543841 /* "A8TE" */ || ndsHeader->romversion != 2
++	 || ndsHeader->romSize > MPDS_MAX_ROM) return;
++
++	const bool saving = (mpdsSaveSize != 0);
++	if (saving) mpdsWriteChunk();
 +
 +	vu32* tag = (vu32*)(0x06000000 + MPDS_TAG_OFF);
 +	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
 +		if (tag[0] == MPDS_TAG_FRAME) {
-+			mpdsTags++;
-+			if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
-+			mpdsShrink(tag);
++			if (!saving) {
++				if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
++				mpdsShrink(tag);
++			}
 +			tag[0] = 0;
++		} else if (tag[0] == MPDS_TAG_STOP) {
++			tag[0] = 0;
++			if (!saving && mpdsCount) mpdsSave(tag[7]);
++			else IPC_SendSync(MPDS_IPC_SAVED);
++			return;
 +		} else if (tag[0] == MPDS_TAG_NOROOM) {
 +			mpdsReport(tag);
 +			tag[0] = 0;
 +			return;
-+		} else if (tag[0] == MPDS_TAG_STOP) {
-+			tag[0] = 0;
-+			if (mpdsCount) mpdsSave(tag[7]);
-+			return;
 +		}
 +	}
-+	static bool announced = false;
 +	if (MPDS_OVERLAY_LOADED()) {
-+		mpdsPings++;
-+		if (!announced) announced = mpdsHeartbeat(1);
 +		IPC_SendSync(MPDS_IPC_FRAME);
-+	} else {
-+		if (mpdsCount) {
-+			mpdsSave(2);
-+		} else if (mpdsPings && !mpdsTags) {
-+			if (!mpdsHeartbeat(2)) return;
-+		}
-+		mpdsPings = 0;
-+		mpdsTags = 0;
-+		announced = false;
++	} else if (mpdsCount && !mpdsSaveSize) {
++		mpdsSave(2);
 +	}
 +}
 +#endif
@@ -156,7 +116,7 @@ index defdb72..e200aef 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2026,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2024,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -168,10 +128,10 @@ index defdb72..e200aef 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..0b77748 100644
+index 24c8b33..e58ca58 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
-@@ -1615,6 +1615,127 @@ void myIrqHandlerVcount(void) {
+@@ -1615,6 +1615,126 @@ void myIrqHandlerVcount(void) {
  }
  
  //---------------------------------------------------------------------------------
@@ -198,10 +158,9 @@ index 24c8b33..0b77748 100644
 +static bool mpdsSawBlack = false;  // second fade seen, waiting to hand over
 +static u32 mpdsScored = 0;         // vblanks since the score came in
 +
-+// The extra RAM must exist and the ROM cache must end below the ring
++// The extra RAM must exist and the game must be wholly in RAM (not using a cache there)
 +static bool mpdsRamFree(void) {
-+	return ce9->consoleModel > 0
-+		&& ce9->cacheAddress + (ce9->cacheSlots * ce9->cacheBlockSize) <= MPDS_RING;
++	return ce9->consoleModel > 0 && (ce9->valueBits & ROMinRAM);
 +}
 +
 +static void mpdsSendTag(u32 tag, u32 score, u32 latched, u32 extra) {
@@ -299,7 +258,7 @@ index 24c8b33..0b77748 100644
  void myIrqHandlerIPC(void) {
  //---------------------------------------------------------------------------------
  	#ifdef DEBUG
-@@ -1705,6 +1826,14 @@ void myIrqHandlerIPC(void) {
+@@ -1705,6 +1825,14 @@ void myIrqHandlerIPC(void) {
  		case 0x9:
  			inGameMenu((s32*)0);
  			break;
@@ -316,10 +275,10 @@ index 24c8b33..0b77748 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..aef9f37
+index 0000000..10ffa3b
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,35 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -335,8 +294,10 @@ index 0000000..aef9f37
 +#define MPDS_TAG_NOROOM  0x4D524603  // extra RAM not free: write why, record nothing
 +#define MPDS_TAG_OFF     0x18000     // in bank C, after the 256x192 capture
 +
-+#define MPDS_CACHE_CUT   0x800000    // taken from the ROM cache for this game only
-+#define MPDS_RING        0x0D800000
++// The game stays in RAM from 0x0C400000 as on a normal launch; the ring goes above it
++#define MPDS_RING        0x0DB00000
++#define MPDS_MAX_ROM     0x1700000   // header "used size": larger could reach the ring
++#define MPDS_CHUNK       0x8000      // bytes written to SD per vblank
 +#define MPDS_WIDTH       128
 +#define MPDS_HEIGHT      96
 +#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey

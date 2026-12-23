@@ -1,32 +1,3 @@
-diff --git a/retail/arm9/source/conf_sd.cpp b/retail/arm9/source/conf_sd.cpp
-index b1d1d42..eb933c0 100644
---- a/retail/arm9/source/conf_sd.cpp
-+++ b/retail/arm9/source/conf_sd.cpp
-@@ -31,6 +31,7 @@
- #include "nitrofs.h"
- #include "igm_text.h"
- #include "locations.h"
-+#include "mpds_record.h"
- #include "version.h"
- 
- #include "nandio.h"
-@@ -1872,6 +1873,16 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
- 				}
- 			}
- 
-+			// The Mario Party DS recorder needs a bigger file than 50 screenshots
-+			if (strncmp(romTid, "A8TE", 4) == 0 && getFileSize(screenshotPath.c_str()) < MPDS_FILE_SIZE) {
-+				FILE *screenshotFile = fopen(screenshotPath.c_str(), "r+b");
-+				if (screenshotFile) {
-+					fseek(screenshotFile, MPDS_FILE_SIZE - 1, SEEK_SET);
-+					fputc('\0', screenshotFile);
-+					fclose(screenshotFile);
-+				}
-+			}
-+
- 			cebin = fopen(pageFilePath.c_str(), "r+");
- 			if (colorTable) {
- 				u16* igmPals = (u16*)igmText;
 diff --git a/retail/bootloaderi/source/arm7/hook_arm9.c b/retail/bootloaderi/source/arm7/hook_arm9.c
 index f8e2dcb..6a35628 100644
 --- a/retail/bootloaderi/source/arm7/hook_arm9.c
@@ -66,75 +37,71 @@ index bebffa7..b43d6d6 100644
  	if ((strncmp(romTid, "UBR", 3) == 0 && consoleModel>0)
  	|| (strncmp(romTid, "KPP", 3) == 0 && consoleModel>0)
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..b50b754 100644
+index defdb72..e200aef 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,107 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,115 @@ void myIrqHandlerFIFO(void) {
  }
  
  
 +#ifndef TWLSDK
 +#include "mpds_record.h"
 +
-+static u32 mpdsHead[2];    // next slot, low and full resolution rings
-+static u32 mpdsCount[2];   // frames held in each
++static u32 mpdsHead = 0;   // next ring slot
++static u32 mpdsCount = 0;  // frames held
++static u32 mpdsPings = 0;  // vblanks with the minigame loaded
++static u32 mpdsTags = 0;   // frames or requests received from the ARM9
 +
-+static void mpdsStore(const vu32* tag) {
-+	const u32 high = (tag[4] != 0); // score is in
-+	const u32 frames = high ? MPDS_HIGH_FRAMES : MPDS_LOW_FRAMES;
-+	u32* record = (u32*)(MPDS_RING + (high ? MPDS_HIGH_OFF + (mpdsHead[1] * MPDS_HIGH_RECORD)
-+	                                       : 32 + (mpdsHead[0] * MPDS_LOW_RECORD)));
-+	for (int i = 0; i < 8; i++) *record++ = tag[i];
++// Proof that this build is running, and how far it got
++static bool mpdsHeartbeat(u32 stage) {
++	static u32 info[8];
++	info[0] = 0x4248504D; // "MPHB"
++	info[1] = stage;      // 1 = minigame loaded, 2 = it closed with nothing recorded
++	info[2] = mpdsPings;
++	info[3] = mpdsTags;
++	info[4] = *(vu32*)0x0215F0A0;
++	if (!tryLockMutex(&saveMutex)) return false;
++	driveInitialize();
++	fileWrite((char*)info, &screenshotFile, 0, sizeof(info));
++	unlockMutex(&saveMutex);
++	return true;
++}
 +
-+#define MPDS_GREY(c) (((((c) & 31) * 2) + ((((c) >> 5) & 31) * 5) + (((c) >> 10) & 31)) >> 4)
-+	const vu32* src = (vu32*)0x06000000; // two pixels per word
-+	if (high) {
-+		for (int i = 0; i < 256 * 192 / 2; i += 4) {
-+			u32 out = 0;
-+			for (int j = 0; j < 4; j++) {
-+				const u32 c = src[i + j];
-+				out |= (MPDS_GREY(c) | (MPDS_GREY(c >> 16) << 4)) << (j * 8);
++static void mpdsShrink(const vu32* tag) {
++	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
++	for (int i = 0; i < 8; i++) ((u32*)record)[i] = tag[i];
++	u8* out = record + 32;
++	const vu16* src = (vu16*)0x06000000;
++	for (int y = 0; y < MPDS_HEIGHT; y++) {
++		for (int x = 0; x < MPDS_WIDTH; x += 2) {
++			u32 byte = 0;
++			for (int i = 0; i < 2; i++) {
++				const u32 c = src[(y * 512) + ((x + i) * 2)];
++				const u32 grey = (((c & 31) * 2) + (((c >> 5) & 31) * 5) + ((c >> 10) & 31)) >> 4;
++				byte |= grey << (i * 4);
 +			}
-+			*record++ = out;
-+		}
-+	} else {
-+		for (int y = 0; y < 96; y++) {
-+			const vu32* row = src + (y * 256);
-+			for (int x = 0; x < 128; x += 8) {
-+				u32 out = 0;
-+				for (int j = 0; j < 8; j++) {
-+					out |= MPDS_GREY(row[x + j]) << (j * 4);
-+				}
-+				*record++ = out;
-+			}
++			*out++ = byte;
 +		}
 +	}
-+	mpdsHead[high] = (mpdsHead[high] + 1) % frames;
-+	if (mpdsCount[high] < frames) mpdsCount[high]++;
++	mpdsHead = (mpdsHead + 1) % MPDS_FRAMES;
++	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
 +
 +// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
-+static bool mpdsSave(u32 reason) {
-+	if (!tryLockMutex(&saveMutex)) return false;
++static void mpdsSave(u32 reason) {
++	if (!tryLockMutex(&saveMutex)) return;
 +	driveInitialize();
 +	u32* header = (u32*)MPDS_RING;
-+	header[0] = 0x3256504D; // "MPV2"
-+	header[1] = mpdsCount[0];
-+	header[2] = (mpdsCount[0] == MPDS_LOW_FRAMES) ? mpdsHead[0] : 0; // oldest frame
++	header[0] = 0x3156504D; // "MPV1"
++	header[1] = mpdsCount;
++	header[2] = (mpdsCount == MPDS_FRAMES) ? mpdsHead : 0; // oldest frame
 +	header[3] = reason;
-+	header[4] = mpdsCount[1];
-+	header[5] = (mpdsCount[1] == MPDS_HIGH_FRAMES) ? mpdsHead[1] : 0;
-+	header[6] = 0;
-+	header[7] = 0;
-+	fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32 + (mpdsCount[0] * MPDS_LOW_RECORD));
-+	if (mpdsCount[1]) {
-+		fileWrite((char*)(MPDS_RING + MPDS_HIGH_OFF), &screenshotFile, MPDS_HIGH_OFF, mpdsCount[1] * MPDS_HIGH_RECORD);
-+	}
-+	mpdsCount[0] = mpdsCount[1] = 0;
-+	mpdsHead[0] = mpdsHead[1] = 0;
++	for (int i = 4; i < 8; i++) header[i] = 0;
++	fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32 + (mpdsCount * MPDS_RECORD));
++	mpdsCount = 0;
++	mpdsHead = 0;
 +	unlockMutex(&saveMutex);
 +	IPC_SendSync(MPDS_IPC_SAVED);
-+	return true;
 +}
 +
 +static void mpdsReport(const vu32* tag) {
@@ -154,22 +121,34 @@ index defdb72..b50b754 100644
 +	vu32* tag = (vu32*)(0x06000000 + MPDS_TAG_OFF);
 +	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
 +		if (tag[0] == MPDS_TAG_FRAME) {
-+			if (tag[1] == 0) { mpdsHead[0] = mpdsHead[1] = mpdsCount[0] = mpdsCount[1] = 0; } // new round
-+			mpdsStore(tag);
++			mpdsTags++;
++			if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
++			mpdsShrink(tag);
 +			tag[0] = 0;
 +		} else if (tag[0] == MPDS_TAG_NOROOM) {
 +			mpdsReport(tag);
 +			tag[0] = 0;
 +			return;
 +		} else if (tag[0] == MPDS_TAG_STOP) {
-+			if (!(mpdsCount[0] | mpdsCount[1]) || mpdsSave(tag[7])) tag[0] = 0; // else retry next vblank
++			tag[0] = 0;
++			if (mpdsCount) mpdsSave(tag[7]);
 +			return;
 +		}
 +	}
++	static bool announced = false;
 +	if (MPDS_OVERLAY_LOADED()) {
++		mpdsPings++;
++		if (!announced) announced = mpdsHeartbeat(1);
 +		IPC_SendSync(MPDS_IPC_FRAME);
-+	} else if (mpdsCount[0] | mpdsCount[1]) {
-+		mpdsSave(2);
++	} else {
++		if (mpdsCount) {
++			mpdsSave(2);
++		} else if (mpdsPings && !mpdsTags) {
++			if (!mpdsHeartbeat(2)) return;
++		}
++		mpdsPings = 0;
++		mpdsTags = 0;
++		announced = false;
 +	}
 +}
 +#endif
@@ -177,7 +156,7 @@ index defdb72..b50b754 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2018,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2026,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -189,7 +168,7 @@ index defdb72..b50b754 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..1e0ee81 100644
+index 24c8b33..0b77748 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
 @@ -1615,6 +1615,127 @@ void myIrqHandlerVcount(void) {
@@ -211,7 +190,7 @@ index 24c8b33..1e0ee81 100644
 +enum { MPDS_WAITING, MPDS_RECORDING, MPDS_SAVING, MPDS_DONE };
 +
 +static u8 mpdsState = MPDS_WAITING;
-+static u8 mpdsPhase = 0;       // a frame takes 3 vblanks, or 6 at full resolution
++static u8 mpdsPhase = 0;       // a frame takes 3 vblanks: capture, hand over, shrink
 +static u32 mpdsVblank = 0;
 +static u32 mpdsFrameNo = 0;
 +static u32 mpdsPresses = 0;
@@ -221,7 +200,7 @@ index 24c8b33..1e0ee81 100644
 +
 +// The extra RAM must exist and the ROM cache must end below the ring
 +static bool mpdsRamFree(void) {
-+	return ce9->consoleModel > 0 && ce9->cacheSlots > 0
++	return ce9->consoleModel > 0
 +		&& ce9->cacheAddress + (ce9->cacheSlots * ce9->cacheBlockSize) <= MPDS_RING;
 +}
 +
@@ -305,7 +284,7 @@ index 24c8b33..1e0ee81 100644
 +		if (MPDS_DISPCAPCNT & BIT(31)) return;
 +		if (MPDS_VRAMCNT_C == 0x80) mpdsSendTag(MPDS_TAG_FRAME, score, latched, brightMain | (brightSub << 16));
 +		mpdsPhase = 2;
-+	} else if (++mpdsPhase >= (latched != 0 ? 6 : 3)) {
++	} else {
 +		mpdsPhase = 0;
 +	}
 +}
@@ -337,10 +316,10 @@ index 24c8b33..1e0ee81 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..3cc86b2
+index 0000000..aef9f37
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,33 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -358,14 +337,11 @@ index 0000000..3cc86b2
 +
 +#define MPDS_CACHE_CUT   0x800000    // taken from the ROM cache for this game only
 +#define MPDS_RING        0x0D800000
-+// Two rings. Until the score is in: 128x96 at 20 fps (cheap, you are mashing).
-+// After it: full 256x192 at 10 fps, so the numbers can be read. 4-bit grey.
-+#define MPDS_LOW_RECORD   (32 + 128 * 96 / 2)
-+#define MPDS_LOW_FRAMES   450        // 22 s
-+#define MPDS_HIGH_RECORD  (32 + 256 * 192 / 2)
-+#define MPDS_HIGH_FRAMES  210        // 21 s
-+#define MPDS_HIGH_OFF     (32 + MPDS_LOW_FRAMES * MPDS_LOW_RECORD)  // in ring and file
-+#define MPDS_FILE_SIZE    0x800000   // screenshots.tar is grown to this for this game
++#define MPDS_WIDTH       128
++#define MPDS_HEIGHT      96
++#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey
++#define MPDS_RECORD      (32 + MPDS_PIXELS)
++#define MPDS_FRAMES      800         // 40 s at 20 fps, fits screenshots.tar
 +#define MPDS_TIMEOUT     (60 * 25)   // vblanks after the score: save even with no second fade
 +
 +// tag words: 0 tag, 1 frame number, 2 vblank number, 3 score, 4 latched score,

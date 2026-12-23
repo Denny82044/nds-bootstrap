@@ -1,8 +1,8 @@
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..9a9e6c9 100644
+index defdb72..cfeeb26 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,103 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,127 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -14,12 +14,33 @@ index defdb72..9a9e6c9 100644
 +static u32 mpdsPings = 0;  // vblanks with the minigame loaded
 +static u32 mpdsTags = 0;   // frames or requests received from the ARM9
 +
-+static void mpdsShrink(const vu32* tag) {
-+	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
-+	for (int i = 0; i < 8; i++) ((u32*)record)[i] = tag[i];
-+	u8* out = record + 32;
-+	// SOUND TEST: no shrinking, the saved picture is left black
-+	for (int i = 0; i < (MPDS_WIDTH * MPDS_HEIGHT) / 8; i++) ((u32*)out)[i] = 0;
++static u32 mpdsRow = MPDS_HEIGHT; // next row to shrink, MPDS_HEIGHT when idle
++
++static u8* mpdsSlot(void) {
++	return (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
++}
++
++static void mpdsBegin(const vu32* tag) {
++	for (int i = 0; i < 8; i++) ((u32*)mpdsSlot())[i] = tag[i];
++	mpdsRow = 0;
++}
++
++// A third of the picture per vblank: all at once was audible in the game's sound
++static void mpdsSlice(void) {
++	u8* out = mpdsSlot() + 32 + (mpdsRow * (MPDS_WIDTH / 2));
++	const vu16* src = (vu16*)0x06000000;
++	for (const u32 end = mpdsRow + MPDS_SLICE; mpdsRow < end; mpdsRow++) {
++		for (int x = 0; x < MPDS_WIDTH; x += 2) {
++			u32 byte = 0;
++			for (int i = 0; i < 2; i++) {
++				const u32 c = src[(mpdsRow * 512) + ((x + i) * 2)];
++				const u32 grey = (((c & 31) * 2) + (((c >> 5) & 31) * 5) + ((c >> 10) & 31)) >> 4;
++				byte |= grey << (i * 4);
++			}
++			*out++ = byte;
++		}
++	}
++	if (mpdsRow < MPDS_HEIGHT) return;
 +	mpdsHead = (mpdsHead + 1) % MPDS_FRAMES;
 +	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
@@ -81,7 +102,7 @@ index defdb72..9a9e6c9 100644
 +		if (tag[0] == MPDS_TAG_FRAME) {
 +			if (!saving) {
 +				if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
-+				mpdsShrink(tag);
++				mpdsBegin(tag);
 +			}
 +			tag[0] = 0;
 +		} else if (tag[0] == MPDS_TAG_STOP) {
@@ -94,6 +115,9 @@ index defdb72..9a9e6c9 100644
 +			tag[0] = 0;
 +			return;
 +		}
++		if (mpdsRow < MPDS_HEIGHT) mpdsSlice();
++	} else {
++		mpdsRow = MPDS_HEIGHT; // bank C was taken back: drop the unfinished frame
 +	}
 +	if (MPDS_OVERLAY_LOADED()) {
 +		IPC_SendSync(MPDS_IPC_FRAME);
@@ -106,7 +130,7 @@ index defdb72..9a9e6c9 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2014,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2038,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -118,7 +142,7 @@ index defdb72..9a9e6c9 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..e58ca58 100644
+index 24c8b33..030ba06 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
 @@ -1615,6 +1615,126 @@ void myIrqHandlerVcount(void) {
@@ -140,7 +164,7 @@ index 24c8b33..e58ca58 100644
 +enum { MPDS_WAITING, MPDS_RECORDING, MPDS_SAVING, MPDS_DONE };
 +
 +static u8 mpdsState = MPDS_WAITING;
-+static u8 mpdsPhase = 0;       // a frame takes 3 vblanks: capture, hand over, shrink
++static u8 mpdsPhase = 0;       // a frame takes 4 vblanks: capture, hand over, two more to shrink
 +static u32 mpdsVblank = 0;
 +static u32 mpdsFrameNo = 0;
 +static u32 mpdsPresses = 0;
@@ -207,7 +231,7 @@ index 24c8b33..e58ca58 100644
 +	mpdsPresses += *(vu8*)0x02002544;
 +
 +	// The second fade: both screens black after the score is in. Remembered, since
-+	// we can only act on it every third vblank.
++	// we can only act on it every fourth vblank.
 +	const u16 brightMain = MPDS_BRIGHT_MAIN;
 +	const u16 brightSub = MPDS_BRIGHT_SUB;
 +	if (latched != 0) {
@@ -234,7 +258,7 @@ index 24c8b33..e58ca58 100644
 +		if (MPDS_VRAMCNT_C == 0x80) mpdsSendTag(MPDS_TAG_FRAME, score, latched, brightMain | (brightSub << 16));
 +		mpdsPhase = 2;
 +	} else {
-+		mpdsPhase = 0;
++		mpdsPhase = (mpdsPhase == 2) ? 3 : 0;
 +	}
 +}
 +
@@ -265,10 +289,10 @@ index 24c8b33..e58ca58 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..10ffa3b
+index 0000000..6ea919a
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -290,9 +314,10 @@ index 0000000..10ffa3b
 +#define MPDS_CHUNK       0x8000      // bytes written to SD per vblank
 +#define MPDS_WIDTH       128
 +#define MPDS_HEIGHT      96
++#define MPDS_SLICE       (MPDS_HEIGHT / 3)
 +#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey
 +#define MPDS_RECORD      (32 + MPDS_PIXELS)
-+#define MPDS_FRAMES      800         // 40 s at 20 fps, fits screenshots.tar
++#define MPDS_FRAMES      800         // 53 s at 15 fps, fits screenshots.tar
 +#define MPDS_TIMEOUT     (60 * 25)   // vblanks after the score: save even with no second fade
 +
 +// tag words: 0 tag, 1 frame number, 2 vblank number, 3 score, 4 latched score,

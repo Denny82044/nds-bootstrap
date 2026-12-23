@@ -1,8 +1,48 @@
+diff --git a/retail/arm9/source/conf_sd.cpp b/retail/arm9/source/conf_sd.cpp
+index b1d1d42..7ccd395 100644
+--- a/retail/arm9/source/conf_sd.cpp
++++ b/retail/arm9/source/conf_sd.cpp
+@@ -88,6 +88,8 @@ extern bool noWhiteFade;
+ 
+ extern void myConsoleDemoInit(void);
+ 
++#include "mpds_record.h"
++
+ off_t getFileSize(const char* path) {
+ 	FILE* fp = fopen(path, "rb");
+ 	off_t fsize = 0;
+@@ -1817,7 +1819,7 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 				screenshotPath = "fat:/_nds/nds-bootstrap/screenshots.tar";
+ 			}
+ 
+-			if (getFileSize(screenshotPath.c_str()) < 0x4BCC00) {
++			if (getFileSize(screenshotPath.c_str()) < MPDS_FILE_SIZE) {
+ 				char buffer[2][0x100] = {{0}};
+ 
+ 				myConsoleDemoInit();
+@@ -1833,7 +1835,7 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 					fread(buffer[0], 1, 0x100, headerFile);
+ 					FILE *screenshotFile = fopen(screenshotPath.c_str(), "wb");
+ 					if (screenshotFile) {
+-						fseek(screenshotFile, 0x4BCC00 - 1, SEEK_SET);
++						fseek(screenshotFile, MPDS_FILE_SIZE - 1, SEEK_SET);
+ 						fputc('\0', screenshotFile);
+ 
+ 						for (int i = 0; i < 50; i++) {
+@@ -1849,7 +1851,7 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 				}
+ 
+ 				consoleClear();
+-				if (getFileSize(screenshotPath.c_str()) < 0x4BCC00) {
++				if (getFileSize(screenshotPath.c_str()) < MPDS_FILE_SIZE) {
+ 					iprintf("Failed to create screenshots.tar");
+ 					while (1) swiWaitForVBlank();
+ 				}
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..cfeeb26 100644
+index defdb72..cf8a252 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,127 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,212 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -20,6 +60,22 @@ index defdb72..cfeeb26 100644
 +	return (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
 +}
 +
++static u32 mpdsStill = MPDS_STILL_SIZE; // bytes copied, MPDS_STILL_SIZE when not copying
++static bool mpdsHaveStill = false;
++static u32 mpdsScore = 0;    // latched score of this round
++static u32 mpdsBest = 0;     // best saved since the game was launched
++static int mpdsSlotNo = -1;  // this session's slot, picked at the first save
++static u32 mpdsSession = 0;
++
++// The full picture, taken as the screen starts fading with the final scores on it
++static void mpdsStillSlice(void) {
++	const u32* src = (u32*)(0x06000000 + mpdsStill);
++	u32* out = (u32*)(MPDS_RING + MPDS_STILL_OFF + mpdsStill);
++	for (int i = 0; i < MPDS_STILL_SLICE / 4; i++) out[i] = src[i];
++	mpdsStill += MPDS_STILL_SLICE;
++	if (mpdsStill >= MPDS_STILL_SIZE) mpdsHaveStill = true;
++}
++
 +static void mpdsBegin(const vu32* tag) {
 +	for (int i = 0; i < 8; i++) ((u32*)mpdsSlot())[i] = tag[i];
 +	mpdsRow = 0;
@@ -28,6 +84,7 @@ index defdb72..cfeeb26 100644
 +// A third of the picture per vblank: all at once was audible in the game's sound
 +static void mpdsSlice(void) {
 +	u8* out = mpdsSlot() + 32 + (mpdsRow * (MPDS_WIDTH / 2));
++	u16* colour = (u16*)(mpdsSlot() + 32 + MPDS_PIXELS);
 +	const vu16* src = (vu16*)0x06000000;
 +	for (const u32 end = mpdsRow + MPDS_SLICE; mpdsRow < end; mpdsRow++) {
 +		for (int x = 0; x < MPDS_WIDTH; x += 2) {
@@ -36,6 +93,9 @@ index defdb72..cfeeb26 100644
 +				const u32 c = src[(mpdsRow * 512) + ((x + i) * 2)];
 +				const u32 grey = (((c & 31) * 2) + (((c >> 5) & 31) * 5) + ((c >> 10) & 31)) >> 4;
 +				byte |= grey << (i * 4);
++				if ((mpdsRow & 3) == 2 && ((x + i) & 3) == 2) {
++					colour[((mpdsRow / 4) * 32) + ((x + i) / 4)] = c;
++				}
 +			}
 +			*out++ = byte;
 +		}
@@ -47,35 +107,84 @@ index defdb72..cfeeb26 100644
 +
 +static u32 mpdsSaveSize = 0;  // non-zero while writing
 +static u32 mpdsSaveDone = 0;
++static u32 mpdsStillDone = 0;
++static u32 mpdsSaveStage = 0;
++static u32 mpdsHeader[8];
 +
-+// Write a little each vblank so nothing stalls. The header goes last.
++static u32 mpdsSlotAt(void) {
++	return MPDS_SLOT_SIZE * (mpdsSlotNo + 1);
++}
++
++// Use an empty slot, else the oldest one that does not hold the all-time best
++static void mpdsPickSlot(void) {
++	u32 session[MPDS_SLOTS];
++	u32 score[MPDS_SLOTS];
++	u32 h[8];
++	int top = 0;
++	for (int i = 0; i < MPDS_SLOTS; i++) {
++		fileRead((char*)h, &screenshotFile, MPDS_SLOT_SIZE * (i + 1), sizeof(h));
++		const bool used = (h[0] == MPDS_MAGIC);
++		session[i] = used ? h[4] : 0;
++		score[i] = used ? h[5] : 0;
++		if (score[i] > score[top]) top = i;
++		if (session[i] > mpdsSession) mpdsSession = session[i];
++	}
++	mpdsSession++;
++	for (int i = 0; i < MPDS_SLOTS; i++) {
++		if (session[i] == 0) { mpdsSlotNo = i; return; }
++		if (i != top && (mpdsSlotNo < 0 || session[i] < session[mpdsSlotNo])) mpdsSlotNo = i;
++	}
++}
++
++// Write a little each vblank so nothing stalls. The old header is cleared first
++// and the new one goes last, so a half written slot never looks valid.
 +static void mpdsWriteChunk(void) {
 +	if (!tryLockMutex(&saveMutex)) return;
 +	driveInitialize();
-+	if (mpdsSaveDone < mpdsSaveSize) {
++	if (mpdsSaveStage == 0) {
++		static u32 blank[8];
++		if (mpdsSlotNo < 0) mpdsPickSlot();
++		mpdsHeader[4] = mpdsSession;
++		fileWrite((char*)blank, &screenshotFile, mpdsSlotAt(), sizeof(blank));
++		mpdsSaveStage = 1;
++	} else if (mpdsSaveDone < mpdsSaveSize) {
 +		u32 len = mpdsSaveSize - mpdsSaveDone;
 +		if (len > MPDS_CHUNK) len = MPDS_CHUNK;
-+		fileWrite((char*)(MPDS_RING + mpdsSaveDone), &screenshotFile, mpdsSaveDone, len);
++		fileWrite((char*)(MPDS_RING + mpdsSaveDone), &screenshotFile, mpdsSlotAt() + mpdsSaveDone, len);
 +		mpdsSaveDone += len;
++	} else if (mpdsHeader[6] && mpdsStillDone < MPDS_STILL_SIZE) {
++		const u32 at = MPDS_STILL_OFF + mpdsStillDone;
++		fileWrite((char*)(MPDS_RING + at), &screenshotFile, mpdsSlotAt() + at, MPDS_CHUNK);
++		mpdsStillDone += MPDS_CHUNK;
 +	} else {
-+		fileWrite((char*)MPDS_RING, &screenshotFile, 0, 32);
++		fileWrite((char*)mpdsHeader, &screenshotFile, mpdsSlotAt(), sizeof(mpdsHeader));
 +		mpdsSaveSize = 0;
 +		mpdsCount = 0;
 +		mpdsHead = 0;
++		mpdsHaveStill = false;
 +	}
 +	unlockMutex(&saveMutex);
 +}
 +
 +// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
++// Only a finished run that beats this session's best is written.
 +static void mpdsSave(u32 reason) {
-+	u32* header = (u32*)MPDS_RING;
-+	header[0] = 0x3156504D; // "MPV1"
-+	header[1] = mpdsCount;
-+	header[2] = (mpdsCount == MPDS_FRAMES) ? mpdsHead : 0; // oldest frame
-+	header[3] = reason;
-+	for (int i = 4; i < 8; i++) header[i] = 0;
-+	mpdsSaveDone = 32;
-+	mpdsSaveSize = 32 + (mpdsCount * MPDS_RECORD);
++	if (mpdsScore <= mpdsBest) {
++		mpdsCount = 0;
++		mpdsHead = 0;
++	} else {
++		mpdsBest = mpdsScore;
++		mpdsHeader[0] = MPDS_MAGIC;
++		mpdsHeader[1] = mpdsCount;
++		mpdsHeader[2] = (mpdsCount == MPDS_FRAMES) ? mpdsHead : 0; // oldest frame
++		mpdsHeader[3] = reason;
++		mpdsHeader[5] = mpdsScore;
++		mpdsHeader[6] = mpdsHaveStill;
++		mpdsSaveDone = 32;
++		mpdsSaveSize = 32 + (mpdsCount * MPDS_RECORD);
++		mpdsStillDone = 0;
++		mpdsSaveStage = 0;
++	}
 +	IPC_SendSync(MPDS_IPC_SAVED); // bank C is not needed any more
 +}
 +
@@ -101,12 +210,26 @@ index defdb72..cfeeb26 100644
 +	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
 +		if (tag[0] == MPDS_TAG_FRAME) {
 +			if (!saving) {
-+				if (tag[1] == 0) { mpdsHead = 0; mpdsCount = 0; } // new round
-+				mpdsBegin(tag);
++				if (tag[1] == 0) { // new round
++					mpdsHead = 0;
++					mpdsCount = 0;
++					mpdsScore = 0;
++					mpdsHaveStill = false;
++					mpdsStill = MPDS_STILL_SIZE;
++				}
++				mpdsScore = tag[4];
++				const u32 bright = tag[7] & 0xFFFF;
++				if (tag[4] && !mpdsHaveStill && (bright >> 14) == 2 && (bright & 31)) {
++					mpdsStill = 0; // this frame becomes the still instead
++				} else {
++					mpdsBegin(tag);
++				}
 +			}
 +			tag[0] = 0;
 +		} else if (tag[0] == MPDS_TAG_STOP) {
 +			tag[0] = 0;
++			mpdsStill = MPDS_STILL_SIZE;
++			if (!saving) mpdsScore = tag[4];
 +			if (!saving && mpdsCount) mpdsSave(tag[7]);
 +			else IPC_SendSync(MPDS_IPC_SAVED);
 +			return;
@@ -115,9 +238,11 @@ index defdb72..cfeeb26 100644
 +			tag[0] = 0;
 +			return;
 +		}
-+		if (mpdsRow < MPDS_HEIGHT) mpdsSlice();
++		if (mpdsStill < MPDS_STILL_SIZE) mpdsStillSlice();
++		else if (mpdsRow < MPDS_HEIGHT) mpdsSlice();
 +	} else {
 +		mpdsRow = MPDS_HEIGHT; // bank C was taken back: drop the unfinished frame
++		mpdsStill = MPDS_STILL_SIZE;
 +	}
 +	if (MPDS_OVERLAY_LOADED()) {
 +		IPC_SendSync(MPDS_IPC_FRAME);
@@ -130,7 +255,7 @@ index defdb72..cfeeb26 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2038,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2123,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -289,10 +414,10 @@ index 24c8b33..030ba06 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..6ea919a
+index 0000000..9790a9e
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,45 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -316,8 +441,17 @@ index 0000000..6ea919a
 +#define MPDS_HEIGHT      96
 +#define MPDS_SLICE       (MPDS_HEIGHT / 3)
 +#define MPDS_PIXELS      (MPDS_WIDTH * MPDS_HEIGHT / 2)  // 4-bit grey
-+#define MPDS_RECORD      (32 + MPDS_PIXELS)
-+#define MPDS_FRAMES      800         // 53 s at 15 fps, fits screenshots.tar
++#define MPDS_COLOUR      (32 * 24 * 2)  // one 15-bit colour per 4x4 block
++#define MPDS_RECORD      (32 + MPDS_PIXELS + MPDS_COLOUR)
++#define MPDS_FRAMES      620         // 41 s at 15 fps
++#define MPDS_STILL_OFF   0x4A0000    // one 256x192 colour still, after the frames
++#define MPDS_STILL_SIZE  0x18000
++#define MPDS_STILL_SLICE (MPDS_STILL_SIZE / 3)
++// screenshots.tar: the menu's own screenshots first, then one slot per session
++#define MPDS_SLOT_SIZE   0x4BCC00
++#define MPDS_SLOTS       10
++#define MPDS_FILE_SIZE   (MPDS_SLOT_SIZE * (MPDS_SLOTS + 1))
++#define MPDS_MAGIC       0x3456504D  // "MPV4"
 +#define MPDS_TIMEOUT     (60 * 25)   // vblanks after the score: save even with no second fade
 +
 +// tag words: 0 tag, 1 frame number, 2 vblank number, 3 score, 4 latched score,

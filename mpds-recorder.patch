@@ -1,8 +1,8 @@
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..1ebe13b 100644
+index defdb72..9a9e6c9 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,113 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,103 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -18,18 +18,8 @@ index defdb72..1ebe13b 100644
 +	u8* record = (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
 +	for (int i = 0; i < 8; i++) ((u32*)record)[i] = tag[i];
 +	u8* out = record + 32;
-+	const vu16* src = (vu16*)0x06000000;
-+	for (int y = 0; y < MPDS_HEIGHT; y++) {
-+		for (int x = 0; x < MPDS_WIDTH; x += 2) {
-+			u32 byte = 0;
-+			for (int i = 0; i < 2; i++) {
-+				const u32 c = src[(y * 512) + ((x + i) * 2)];
-+				const u32 grey = (((c & 31) * 2) + (((c >> 5) & 31) * 5) + ((c >> 10) & 31)) >> 4;
-+				byte |= grey << (i * 4);
-+			}
-+			*out++ = byte;
-+		}
-+	}
++	// SOUND TEST: no shrinking, the saved picture is left black
++	for (int i = 0; i < (MPDS_WIDTH * MPDS_HEIGHT) / 8; i++) ((u32*)out)[i] = 0;
 +	mpdsHead = (mpdsHead + 1) % MPDS_FRAMES;
 +	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
@@ -116,7 +106,7 @@ index defdb72..1ebe13b 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2024,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2014,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  

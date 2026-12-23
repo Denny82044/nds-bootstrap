@@ -39,10 +39,10 @@ index b1d1d42..7ccd395 100644
  					while (1) swiWaitForVBlank();
  				}
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..cf8a252 100644
+index defdb72..bd8888d 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,212 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,239 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -58,6 +58,22 @@ index defdb72..cf8a252 100644
 +
 +static u8* mpdsSlot(void) {
 +	return (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
++}
++
++// Note how far things got, so a missing recording can be explained
++static void mpdsNote(u32 event, u32 a, u32 b, u32 c) {
++	static u32 note[8];
++	note[0] = MPDS_DIAG_MAGIC;
++	note[1] = event;
++	note[2] = a;
++	note[3] = b;
++	note[4] = c;
++	note[5] = mpdsPings;
++	note[6] = mpdsTags;
++	if (!tryLockMutex(&saveMutex)) return;
++	driveInitialize();
++	fileWrite((char*)note, &screenshotFile, MPDS_DIAG_OFF + (event * sizeof(note)), sizeof(note));
++	unlockMutex(&saveMutex);
 +}
 +
 +static u32 mpdsStill = MPDS_STILL_SIZE; // bytes copied, MPDS_STILL_SIZE when not copying
@@ -117,9 +133,9 @@ index defdb72..cf8a252 100644
 +
 +// Use an empty slot, else the oldest one that does not hold the all-time best
 +static void mpdsPickSlot(void) {
-+	u32 session[MPDS_SLOTS];
-+	u32 score[MPDS_SLOTS];
-+	u32 h[8];
++	static u32 session[MPDS_SLOTS]; // static: the interrupt stack is small
++	static u32 score[MPDS_SLOTS];
++	static u32 h[8];
 +	int top = 0;
 +	for (int i = 0; i < MPDS_SLOTS; i++) {
 +		fileRead((char*)h, &screenshotFile, MPDS_SLOT_SIZE * (i + 1), sizeof(h));
@@ -144,6 +160,13 @@ index defdb72..cf8a252 100644
 +	if (mpdsSaveStage == 0) {
 +		static u32 blank[8];
 +		if (mpdsSlotNo < 0) mpdsPickSlot();
++		static u32 pick[8];
++		pick[0] = MPDS_DIAG_MAGIC;
++		pick[1] = 3;
++		pick[2] = mpdsSlotNo;
++		pick[3] = mpdsSession;
++		pick[4] = mpdsSaveSize;
++		fileWrite((char*)pick, &screenshotFile, MPDS_DIAG_OFF + (3 * sizeof(pick)), sizeof(pick));
 +		mpdsHeader[4] = mpdsSession;
 +		fileWrite((char*)blank, &screenshotFile, mpdsSlotAt(), sizeof(blank));
 +		mpdsSaveStage = 1;
@@ -169,6 +192,7 @@ index defdb72..cf8a252 100644
 +// reason: 1 = saw the second fade, 2 = the minigame unloaded first, 3 = timeout
 +// Only a finished run that beats this session's best is written.
 +static void mpdsSave(u32 reason) {
++	mpdsNote(2, reason, mpdsScore, mpdsCount);
 +	if (mpdsScore <= mpdsBest) {
 +		mpdsCount = 0;
 +		mpdsHead = 0;
@@ -209,6 +233,8 @@ index defdb72..cf8a252 100644
 +	vu32* tag = (vu32*)(0x06000000 + MPDS_TAG_OFF);
 +	if (*(vu8*)0x04000240 & 1) { // VRAMSTAT: bank C is ours
 +		if (tag[0] == MPDS_TAG_FRAME) {
++			mpdsTags++;
++			if (mpdsTags == 1) mpdsNote(1, tag[1], tag[3], tag[4]);
 +			if (!saving) {
 +				if (tag[1] == 0) { // new round
 +					mpdsHead = 0;
@@ -245,6 +271,7 @@ index defdb72..cf8a252 100644
 +		mpdsStill = MPDS_STILL_SIZE;
 +	}
 +	if (MPDS_OVERLAY_LOADED()) {
++		if (mpdsPings++ == 0) mpdsNote(0, ndsHeader->romSize, 0, 0);
 +		IPC_SendSync(MPDS_IPC_FRAME);
 +	} else if (mpdsCount && !mpdsSaveSize) {
 +		mpdsSave(2);
@@ -255,7 +282,7 @@ index defdb72..cf8a252 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2123,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2150,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -414,10 +441,10 @@ index 24c8b33..030ba06 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mpds_record.h b/retail/common/include/mpds_record.h
 new file mode 100644
-index 0000000..9790a9e
+index 0000000..6b3b386
 --- /dev/null
 +++ b/retail/common/include/mpds_record.h
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,47 @@
 +#ifndef MPDS_RECORD_H
 +#define MPDS_RECORD_H
 +
@@ -451,6 +478,8 @@ index 0000000..9790a9e
 +#define MPDS_SLOT_SIZE   0x4BCC00
 +#define MPDS_SLOTS       10
 +#define MPDS_FILE_SIZE   (MPDS_SLOT_SIZE * (MPDS_SLOTS + 1))
++#define MPDS_DIAG_OFF    0x4A8000    // progress notes, in an unused menu screenshot
++#define MPDS_DIAG_MAGIC  0x4744504D  // "MPDG"
 +#define MPDS_MAGIC       0x3456504D  // "MPV4"
 +#define MPDS_TIMEOUT     (60 * 25)   // vblanks after the score: save even with no second fade
 +

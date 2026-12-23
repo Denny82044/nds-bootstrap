@@ -39,10 +39,10 @@ index b1d1d42..7ccd395 100644
  					while (1) swiWaitForVBlank();
  				}
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..bd8888d 100644
+index defdb72..5149f37 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,239 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,253 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -60,6 +60,9 @@ index defdb72..bd8888d 100644
 +	return (u8*)MPDS_RING + 32 + (mpdsHead * MPDS_RECORD);
 +}
 +
++static u32 mpdsDone = 0;     // frames fully shrunk
++static u32 mpdsDropped = 0;  // frames abandoned part way
++
 +// Note how far things got, so a missing recording can be explained
 +static void mpdsNote(u32 event, u32 a, u32 b, u32 c) {
 +	static u32 note[8];
@@ -70,6 +73,7 @@ index defdb72..bd8888d 100644
 +	note[4] = c;
 +	note[5] = mpdsPings;
 +	note[6] = mpdsTags;
++	note[7] = (mpdsDone << 16) | (mpdsDropped & 0xFFFF);
 +	if (!tryLockMutex(&saveMutex)) return;
 +	driveInitialize();
 +	fileWrite((char*)note, &screenshotFile, MPDS_DIAG_OFF + (event * sizeof(note)), sizeof(note));
@@ -117,6 +121,7 @@ index defdb72..bd8888d 100644
 +		}
 +	}
 +	if (mpdsRow < MPDS_HEIGHT) return;
++	mpdsDone++;
 +	mpdsHead = (mpdsHead + 1) % MPDS_FRAMES;
 +	if (mpdsCount < MPDS_FRAMES) mpdsCount++;
 +}
@@ -235,6 +240,8 @@ index defdb72..bd8888d 100644
 +		if (tag[0] == MPDS_TAG_FRAME) {
 +			mpdsTags++;
 +			if (mpdsTags == 1) mpdsNote(1, tag[1], tag[3], tag[4]);
++			if (mpdsRow < MPDS_HEIGHT) mpdsDropped++;
++			if ((mpdsTags & 15) == 0) mpdsNote(4, tag[1], tag[4], mpdsCount);
 +			if (!saving) {
 +				if (tag[1] == 0) { // new round
 +					mpdsHead = 0;
@@ -253,6 +260,7 @@ index defdb72..bd8888d 100644
 +			}
 +			tag[0] = 0;
 +		} else if (tag[0] == MPDS_TAG_STOP) {
++			mpdsNote(5, tag[7], tag[4], mpdsCount);
 +			tag[0] = 0;
 +			mpdsStill = MPDS_STILL_SIZE;
 +			if (!saving) mpdsScore = tag[4];
@@ -267,14 +275,20 @@ index defdb72..bd8888d 100644
 +		if (mpdsStill < MPDS_STILL_SIZE) mpdsStillSlice();
 +		else if (mpdsRow < MPDS_HEIGHT) mpdsSlice();
 +	} else {
++		if (mpdsRow < MPDS_HEIGHT) mpdsDropped++;
 +		mpdsRow = MPDS_HEIGHT; // bank C was taken back: drop the unfinished frame
 +		mpdsStill = MPDS_STILL_SIZE;
 +	}
 +	if (MPDS_OVERLAY_LOADED()) {
 +		if (mpdsPings++ == 0) mpdsNote(0, ndsHeader->romSize, 0, 0);
 +		IPC_SendSync(MPDS_IPC_FRAME);
-+	} else if (mpdsCount && !mpdsSaveSize) {
-+		mpdsSave(2);
++	} else {
++		static bool gone = false;
++		if (mpdsPings && !gone) {
++			gone = true;
++			mpdsNote(6, mpdsSaveSize, mpdsScore, mpdsCount);
++		}
++		if (mpdsCount && !mpdsSaveSize) mpdsSave(2);
 +	}
 +}
 +#endif
@@ -282,7 +296,7 @@ index defdb72..bd8888d 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2150,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2164,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  

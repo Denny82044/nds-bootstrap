@@ -69,7 +69,7 @@ index b1d1d42..5937872 100644
  				u16* igmPals = (u16*)igmText;
 diff --git a/retail/arm9/source/mpds_sessions.cpp b/retail/arm9/source/mpds_sessions.cpp
 new file mode 100644
-index 0000000..27d6bcc
+index 0000000..17c9f7e
 --- /dev/null
 +++ b/retail/arm9/source/mpds_sessions.cpp
 @@ -0,0 +1,92 @@
@@ -132,9 +132,9 @@ index 0000000..27d6bcc
 +			mkdir(session, 0777);
 +		}
 +
-+		snprintf(folder, sizeof(folder), "%s/%u.%u in", session, header[3] / 10, header[3] % 10);
++		snprintf(folder, sizeof(folder), "%s/%u.%u in", session, (header[3] & 0xFFFF) / 10, (header[3] & 0xFFFF) % 10);
 +		for (int n = 2; access(folder, F_OK) == 0; n++) {
-+			snprintf(folder, sizeof(folder), "%s/%u.%u in (%d)", session, header[3] / 10, header[3] % 10, n);
++			snprintf(folder, sizeof(folder), "%s/%u.%u in (%d)", session, (header[3] & 0xFFFF) / 10, (header[3] & 0xFFFF) % 10, n);
 +		}
 +		mkdir(folder, 0777);
 +		snprintf(path, sizeof(path), "%s/replay.mprp", folder);
@@ -166,7 +166,7 @@ index 0000000..27d6bcc
 +	fclose(file);
 +}
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..ff3f3d6 100644
+index defdb72..b2bec92 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
 @@ -1820,6 +1820,148 @@ void myIrqHandlerFIFO(void) {
@@ -304,7 +304,7 @@ index defdb72..ff3f3d6 100644
 +	} else {
 +		mprpAppend(now);
 +		if (now[1] != 0 && mprpTail == 0) {
-+			mprpHeader[3] = now[2];
++			mprpHeader[3] = now[2] | MPRP_CHARS(*(vu32*)MPRP_PLAYER(0), *(vu32*)MPRP_PLAYER(1));
 +			mprpKept = true;
 +			mprpSave(); // straight away, in case the console is switched off
 +		}
@@ -330,10 +330,10 @@ index defdb72..ff3f3d6 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..e36b9c4 100644
+index 24c8b33..774b10b 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
-@@ -1615,6 +1615,22 @@ void myIrqHandlerVcount(void) {
+@@ -1615,6 +1615,25 @@ void myIrqHandlerVcount(void) {
  }
  
  //---------------------------------------------------------------------------------
@@ -346,6 +346,9 @@ index 24c8b33..e36b9c4 100644
 +static void mprpFlush(void) {
 +	DC_FlushRange((u32*)MPRP_HISTORY, 0x40);
 +	DC_FlushRange((u32*)0x0214D434, 4); // the player's record
++	DC_FlushRange((u32*)MPRP_MODE_WORD, 4);
++	DC_FlushRange((u32*)MPRP_PLAYER(0), 4); // characters
++	DC_FlushRange((u32*)MPRP_PLAYER(1), 4);
 +	DC_FlushRange((u32*)0x0215F0A0, 4);
 +	const u32 work = *(vu32*)0x0215F0A0;
 +	if (work < 0x02000000 || work >= 0x023FF000 || (work & 3)) return;
@@ -356,7 +359,7 @@ index 24c8b33..e36b9c4 100644
  void myIrqHandlerIPC(void) {
  //---------------------------------------------------------------------------------
  	#ifdef DEBUG
-@@ -1705,6 +1721,11 @@ void myIrqHandlerIPC(void) {
+@@ -1705,6 +1724,11 @@ void myIrqHandlerIPC(void) {
  		case 0x9:
  			inGameMenu((s32*)0);
  			break;
@@ -370,10 +373,10 @@ index 24c8b33..e36b9c4 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mprp.h b/retail/common/include/mprp.h
 new file mode 100644
-index 0000000..5e240dd
+index 0000000..ce3a823
 --- /dev/null
 +++ b/retail/common/include/mprp.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,30 @@
 +// Replay recorder for Mario Party DS (USA Rev 2) "Get the Lead Out"
 +#ifndef MPRP_H
 +#define MPRP_H
@@ -396,5 +399,11 @@ index 0000000..5e240dd
 +#define MPRP_SLOT(i)      (0x4BD000 + ((i) * 0x10000))
 +#define MPRP_SLOTS        200
 +#define MPRP_FILE_SIZE    MPRP_SLOT(MPRP_SLOTS)
++// The game's player records; the low 3 bits of each are the character
++#define MPRP_MODE_WORD    0x0214CD74
++#define MPRP_MODE()       ((*(vu32*)MPRP_MODE_WORD >> 7) & 7)
++#define MPRP_PLAYER(i)    ((MPRP_MODE() == 0 ? 0x0214CD88 : MPRP_MODE() == 3 ? 0x0214CFBC : 0x0214D1F0) + 0x24 + (i) * 0x74)
++// The saved score word also holds the two characters
++#define MPRP_CHARS(p1, com) ((1 << 24) | (((p1) & 7) << 16) | (((com) & 7) << 20))
 +#define MPRP_LOADED() (*(vu32*)0x0215C260 == 0xE24DD008 && *(vu32*)0x0215C660 == 0x13A0000C && *(vu32*)0x0215D660 == 0x0215EFC0)
 +#endif

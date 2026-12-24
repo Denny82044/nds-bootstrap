@@ -1,8 +1,8 @@
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..3592eb5 100644
+index defdb72..c16d604 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,116 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,134 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -18,12 +18,24 @@ index defdb72..3592eb5 100644
 +static u32 mprpSaveDone = 0;
 +static int mprpSlot = -1;       // this session's slot
 +static u32 mprpHeader[4];       // magic, samples, session, score
-+static u16 mprpPrevious[MPRP_SAMPLE];
++static u32 mprpLeadHead = 0;    // ring of the frames leading up to the round
++static u32 mprpLeadCount = 0;
 +
 +static void mprpAppend(const u16* sample) {
 +	u16* out = (u16*)(MPRP_BUFFER + 16 + (mprpCount * MPRP_SAMPLE * 2));
 +	for (int i = 0; i < MPRP_SAMPLE; i++) out[i] = sample[i];
 +	mprpCount++;
++}
++
++static u16* mprpLeadAt(u32 i) {
++	return (u16*)(MPRP_BUFFER + 0x10000 + (i * MPRP_SAMPLE * 2));
++}
++
++static void mprpKeepLead(const u16* sample) {
++	u16* out = mprpLeadAt(mprpLeadHead);
++	for (int i = 0; i < MPRP_SAMPLE; i++) out[i] = sample[i];
++	mprpLeadHead = (mprpLeadHead + 1) % MPRP_LEAD;
++	if (mprpLeadCount < MPRP_LEAD) mprpLeadCount++;
 +}
 +
 +// Use an empty slot, else the oldest one that does not hold the all-time best
@@ -77,6 +89,7 @@ index defdb72..3592eb5 100644
 +
 +	if (!MPRP_LOADED()) {
 +		mprpState = MPRP_IDLE; // left the minigame early: nothing to keep
++		mprpLeadCount = 0;
 +		return;
 +	}
 +	const u32 work = *(vu32*)0x0215F0A0;
@@ -84,7 +97,10 @@ index defdb72..3592eb5 100644
 +		u16 now[MPRP_SAMPLE];
 +		now[0] = *(vu16*)(work + 0x230); // round timer, 599 counting down
 +		now[1] = *(vu16*)(work + 0x202); // results tally: leaves 0 once the round is over
-+		for (int i = 0; i < 4; i++) now[2 + i] = *(vu16*)(work + 0x200 + (i * 0xC));
++		now[2] = *(vu16*)(work + 0x200);
++		now[3] = *(vu16*)(work + 0x20C);
++		now[4] = *(vu8*)0x02002544;
++		now[5] = *(vu16*)0x0214D434;
 +		const bool fresh = (now[0] == 599 && now[1] == 0 && now[2] == 0);
 +
 +		if (fresh && !mprpSaveSize) {
@@ -92,7 +108,9 @@ index defdb72..3592eb5 100644
 +		} else if (mprpState == MPRP_ARMED && now[0] < 599 && now[0] > 500) {
 +			mprpState = MPRP_RECORDING;
 +			mprpCount = 0;
-+			mprpAppend(mprpPrevious); // the last frame before the timer moved
++			const u32 first = (mprpLeadHead + MPRP_LEAD - mprpLeadCount) % MPRP_LEAD;
++			for (u32 i = 0; i < mprpLeadCount; i++) mprpAppend(mprpLeadAt((first + i) % MPRP_LEAD));
++			mprpLeadCount = 0;
 +		}
 +		if (mprpState == MPRP_RECORDING) {
 +			mprpAppend(now);
@@ -110,7 +128,7 @@ index defdb72..3592eb5 100644
 +				mprpState = MPRP_DONE;
 +			}
 +		}
-+		for (int i = 0; i < MPRP_SAMPLE; i++) mprpPrevious[i] = now[i];
++		if (mprpState != MPRP_RECORDING) mprpKeepLead(now);
 +	}
 +	IPC_SendSync(MPRP_IPC); // ask for fresh values for the next vblank
 +}
@@ -119,7 +137,7 @@ index defdb72..3592eb5 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2027,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2045,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -131,10 +149,10 @@ index defdb72..3592eb5 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..ff079d0 100644
+index 24c8b33..71db8ea 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
-@@ -1615,6 +1615,20 @@ void myIrqHandlerVcount(void) {
+@@ -1615,6 +1615,22 @@ void myIrqHandlerVcount(void) {
  }
  
  //---------------------------------------------------------------------------------
@@ -145,6 +163,8 @@ index 24c8b33..ff079d0 100644
 +// The ARM7 does the recording, but it can't see the ARM9's data cache: push the
 +// few values it reads out to main RAM.
 +static void mprpFlush(void) {
++	DC_FlushRange((u32*)0x02002544, 4); // presses this frame (1080Hz mod)
++	DC_FlushRange((u32*)0x0214D434, 4); // the player's record
 +	DC_FlushRange((u32*)0x0215F0A0, 4);
 +	const u32 work = *(vu32*)0x0215F0A0;
 +	if (work < 0x02000000 || work >= 0x023FF000 || (work & 3)) return;
@@ -155,7 +175,7 @@ index 24c8b33..ff079d0 100644
  void myIrqHandlerIPC(void) {
  //---------------------------------------------------------------------------------
  	#ifdef DEBUG
-@@ -1705,6 +1719,11 @@ void myIrqHandlerIPC(void) {
+@@ -1705,6 +1721,11 @@ void myIrqHandlerIPC(void) {
  		case 0x9:
  			inGameMenu((s32*)0);
  			break;
@@ -169,19 +189,20 @@ index 24c8b33..ff079d0 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mprp.h b/retail/common/include/mprp.h
 new file mode 100644
-index 0000000..efadd50
+index 0000000..e09e58b
 --- /dev/null
 +++ b/retail/common/include/mprp.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,16 @@
 +// Replay recorder for Mario Party DS (USA Rev 2) "Get the Lead Out"
 +#ifndef MPRP_H
 +#define MPRP_H
 +#define MPRP_IPC          0xA         // ARM7 -> ARM9, once per vblank while the minigame is loaded
-+#define MPRP_MAGIC        0x5052504D  // "MPRP"
++#define MPRP_MAGIC        0x3252504D  // "MPR2"
 +#define MPRP_BUFFER       0x0DB00000  // extra 3DS RAM, unused while the ROM is below it
 +#define MPRP_MAX_ROM      0x1700000
-+#define MPRP_MAX_SAMPLES  2048
-+#define MPRP_SAMPLE       6           // u16s: timer, latched, four scores
++#define MPRP_MAX_SAMPLES  4096
++#define MPRP_LEAD         900         // vblanks kept from before the round starts
++#define MPRP_SAMPLE       6           // u16s: timer, tally, score, opponent score, presses, record
 +#define MPRP_CHUNK        0x1000
 +// Ten session slots, in the last ten (normally unused) screenshots of screenshots.tar
 +#define MPRP_SLOT(i)      (0x200 + ((40 + (i)) * 0x18400))

@@ -1,8 +1,8 @@
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..c16d604 100644
+index defdb72..233a1a0 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,134 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,165 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -36,6 +36,36 @@ index defdb72..c16d604 100644
 +	for (int i = 0; i < MPRP_SAMPLE; i++) out[i] = sample[i];
 +	mprpLeadHead = (mprpLeadHead + 1) % MPRP_LEAD;
 +	if (mprpLeadCount < MPRP_LEAD) mprpLeadCount++;
++}
++
++static u32 mprpTail = 0;        // vblanks since the tally started
++static bool mprpKept = false;   // this round is the session's best
++static int mprpIndex = -1;      // how far through the press history we are
++
++// Every press polled since last vblank, so none are missed or counted twice
++static u32 mprpPresses(void) {
++	const u32 next = *(vu8*)(MPRP_HISTORY + 60);
++	u32 presses = 0;
++	if (next >= 60) return 0;
++	if (mprpIndex >= 0) {
++		for (u32 i = mprpIndex; i != next; i = (i + 1) % 60) presses += *(vu8*)(MPRP_HISTORY + i);
++	}
++	mprpIndex = next;
++	return presses;
++}
++
++static void mprpSave(void) {
++	mprpHeader[0] = MPRP_MAGIC;
++	mprpHeader[1] = mprpCount;
++	mprpHeader[3] = mprpBest;
++	mprpSaveDone = 0;
++	mprpSaveSize = 16 + (mprpCount * MPRP_SAMPLE * 2);
++}
++
++// The round is over for good: write it again, now with everything after the tally
++static void mprpFinish(void) {
++	if (mprpState == MPRP_RECORDING && mprpKept) mprpSave();
++	mprpState = MPRP_DONE;
 +}
 +
 +// Use an empty slot, else the oldest one that does not hold the all-time best
@@ -88,47 +118,48 @@ index defdb72..c16d604 100644
 +	if (mprpSaveSize) mprpWrite();
 +
 +	if (!MPRP_LOADED()) {
-+		mprpState = MPRP_IDLE; // left the minigame early: nothing to keep
++		mprpFinish();
++		mprpState = MPRP_IDLE;
 +		mprpLeadCount = 0;
++		mprpIndex = -1;
 +		return;
 +	}
 +	const u32 work = *(vu32*)0x0215F0A0;
-+	if (work >= 0x02000000 && work < 0x023FF000 && !(work & 3)) {
-+		u16 now[MPRP_SAMPLE];
-+		now[0] = *(vu16*)(work + 0x230); // round timer, 599 counting down
-+		now[1] = *(vu16*)(work + 0x202); // results tally: leaves 0 once the round is over
-+		now[2] = *(vu16*)(work + 0x200);
-+		now[3] = *(vu16*)(work + 0x20C);
-+		now[4] = *(vu8*)0x02002544;
-+		now[5] = *(vu16*)0x0214D434;
-+		const bool fresh = (now[0] == 599 && now[1] == 0 && now[2] == 0);
++	const bool ready = (work >= 0x02000000 && work < 0x023FF000 && !(work & 3));
++	u16 now[MPRP_SAMPLE];
++	now[0] = ready ? *(vu16*)(work + 0x230) : 0; // round timer, 599 counting down
++	now[1] = ready ? *(vu16*)(work + 0x202) : 0; // results tally: leaves 0 once the round is over
++	now[2] = ready ? *(vu16*)(work + 0x200) : 0;
++	now[3] = ready ? *(vu16*)(work + 0x20C) : 0;
++	now[4] = mprpPresses();
++	now[5] = *(vu16*)0x0214D434;
++	const bool fresh = ready && (now[0] == 599 && now[1] == 0 && now[2] == 0);
 +
-+		if (fresh && !mprpSaveSize) {
-+			mprpState = MPRP_ARMED;
-+		} else if (mprpState == MPRP_ARMED && now[0] < 599 && now[0] > 500) {
-+			mprpState = MPRP_RECORDING;
-+			mprpCount = 0;
-+			const u32 first = (mprpLeadHead + MPRP_LEAD - mprpLeadCount) % MPRP_LEAD;
-+			for (u32 i = 0; i < mprpLeadCount; i++) mprpAppend(mprpLeadAt((first + i) % MPRP_LEAD));
-+			mprpLeadCount = 0;
++	if (fresh) {
++		mprpFinish();
++		mprpState = MPRP_ARMED;
++	} else if (mprpState == MPRP_ARMED && now[0] < 599 && now[0] > 500) {
++		mprpState = MPRP_RECORDING;
++		mprpCount = 0;
++		mprpTail = 0;
++		mprpKept = false;
++		mprpSaveSize = 0; // a longer round supersedes anything still being written
++		const u32 first = (mprpLeadHead + MPRP_LEAD - mprpLeadCount) % MPRP_LEAD;
++		for (u32 i = 0; i < mprpLeadCount; i++) mprpAppend(mprpLeadAt((first + i) % MPRP_LEAD));
++		mprpLeadCount = 0;
++	}
++
++	if (mprpState != MPRP_RECORDING) {
++		mprpKeepLead(now);
++	} else {
++		mprpAppend(now);
++		if (now[1] != 0 && mprpTail == 0 && now[2] > mprpBest) {
++			mprpBest = now[2];
++			mprpKept = true;
++			mprpSave(); // straight away, in case the console is switched off
 +		}
-+		if (mprpState == MPRP_RECORDING) {
-+			mprpAppend(now);
-+			if (now[1] != 0) {
-+				mprpState = MPRP_DONE;
-+				if (now[2] > mprpBest) {
-+					mprpBest = now[2];
-+					mprpHeader[0] = MPRP_MAGIC;
-+					mprpHeader[1] = mprpCount;
-+					mprpHeader[3] = now[2];
-+					mprpSaveDone = 0;
-+					mprpSaveSize = 16 + (mprpCount * MPRP_SAMPLE * 2);
-+				}
-+			} else if (mprpCount >= MPRP_MAX_SAMPLES) {
-+				mprpState = MPRP_DONE;
-+			}
-+		}
-+		if (mprpState != MPRP_RECORDING) mprpKeepLead(now);
++		if (now[1] != 0 || mprpTail) mprpTail++;
++		if (mprpTail >= MPRP_TAIL || mprpCount >= MPRP_MAX_SAMPLES) mprpFinish();
 +	}
 +	IPC_SendSync(MPRP_IPC); // ask for fresh values for the next vblank
 +}
@@ -137,7 +168,7 @@ index defdb72..c16d604 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2045,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2076,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -149,7 +180,7 @@ index defdb72..c16d604 100644
  		if (tryLockMutex(&saveMutex)) {
  #ifdef TWLSDK
 diff --git a/retail/cardenginei/arm9/source/cardengine.c b/retail/cardenginei/arm9/source/cardengine.c
-index 24c8b33..71db8ea 100644
+index 24c8b33..e36b9c4 100644
 --- a/retail/cardenginei/arm9/source/cardengine.c
 +++ b/retail/cardenginei/arm9/source/cardengine.c
 @@ -1615,6 +1615,22 @@ void myIrqHandlerVcount(void) {
@@ -163,7 +194,7 @@ index 24c8b33..71db8ea 100644
 +// The ARM7 does the recording, but it can't see the ARM9's data cache: push the
 +// few values it reads out to main RAM.
 +static void mprpFlush(void) {
-+	DC_FlushRange((u32*)0x02002544, 4); // presses this frame (1080Hz mod)
++	DC_FlushRange((u32*)MPRP_HISTORY, 0x40);
 +	DC_FlushRange((u32*)0x0214D434, 4); // the player's record
 +	DC_FlushRange((u32*)0x0215F0A0, 4);
 +	const u32 work = *(vu32*)0x0215F0A0;
@@ -189,10 +220,10 @@ index 24c8b33..71db8ea 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mprp.h b/retail/common/include/mprp.h
 new file mode 100644
-index 0000000..e09e58b
+index 0000000..95503e5
 --- /dev/null
 +++ b/retail/common/include/mprp.h
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,19 @@
 +// Replay recorder for Mario Party DS (USA Rev 2) "Get the Lead Out"
 +#ifndef MPRP_H
 +#define MPRP_H
@@ -204,6 +235,9 @@ index 0000000..e09e58b
 +#define MPRP_LEAD         900         // vblanks kept from before the round starts
 +#define MPRP_SAMPLE       6           // u16s: timer, tally, score, opponent score, presses, record
 +#define MPRP_CHUNK        0x1000
++#define MPRP_TAIL         1500        // vblanks kept after the results tally starts
++// 1080Hz mod: the local player's presses for the last 60 pad polls, then the next index
++#define MPRP_HISTORY      0x02002500
 +// Ten session slots, in the last ten (normally unused) screenshots of screenshots.tar
 +#define MPRP_SLOT(i)      (0x200 + ((40 + (i)) * 0x18400))
 +#define MPRP_SLOTS        10

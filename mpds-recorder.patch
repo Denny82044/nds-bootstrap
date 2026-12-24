@@ -1,8 +1,175 @@
+diff --git a/retail/arm9/source/conf_sd.cpp b/retail/arm9/source/conf_sd.cpp
+index b1d1d42..5937872 100644
+--- a/retail/arm9/source/conf_sd.cpp
++++ b/retail/arm9/source/conf_sd.cpp
+@@ -28,6 +28,7 @@
+ #include "cheat_engine.h"
+ #include "configuration.h"
+ #include "conf_sd.h"
++#include "mprp.h"
+ #include "nitrofs.h"
+ #include "igm_text.h"
+ #include "locations.h"
+@@ -74,6 +75,7 @@ extern std::string cheatFilePath;
+ extern std::string ramDumpPath;
+ extern std::string srParamsFilePath;
+ extern std::string screenshotPath;
++extern void mpdsSortRuns(const char* pending, const char* drive);
+ extern std::string apFixOverlaysPath;
+ extern std::string musicsFilePath;
+ extern std::string pageFilePath;
+@@ -1817,7 +1819,18 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 				screenshotPath = "fat:/_nds/nds-bootstrap/screenshots.tar";
+ 			}
+ 
+-			if (getFileSize(screenshotPath.c_str()) < 0x4BCC00) {
++			// Mario Party DS: a bigger file in its own folder, which also holds recorded runs
++			const bool mpds = (memcmp(romTid, "A8TE", 4) == 0);
++			const char* mpdsDrive = conf->bootstrapOnFlashcard ? "fat:" : "sd:";
++			off_t screenshotSize = 0x4BCC00;
++			if (mpds) {
++				screenshotPath = std::string(mpdsDrive) + "/mpdsrecorder";
++				mkdir(screenshotPath.c_str(), 0777);
++				screenshotPath += "/pending.bin";
++				screenshotSize = MPRP_FILE_SIZE;
++			}
++
++			if (getFileSize(screenshotPath.c_str()) < screenshotSize) {
+ 				char buffer[2][0x100] = {{0}};
+ 
+ 				myConsoleDemoInit();
+@@ -1833,7 +1846,7 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 					fread(buffer[0], 1, 0x100, headerFile);
+ 					FILE *screenshotFile = fopen(screenshotPath.c_str(), "wb");
+ 					if (screenshotFile) {
+-						fseek(screenshotFile, 0x4BCC00 - 1, SEEK_SET);
++						fseek(screenshotFile, screenshotSize - 1, SEEK_SET);
+ 						fputc('\0', screenshotFile);
+ 
+ 						for (int i = 0; i < 50; i++) {
+@@ -1849,7 +1862,7 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 				}
+ 
+ 				consoleClear();
+-				if (getFileSize(screenshotPath.c_str()) < 0x4BCC00) {
++				if (getFileSize(screenshotPath.c_str()) < screenshotSize) {
+ 					iprintf("Failed to create screenshots.tar");
+ 					while (1) swiWaitForVBlank();
+ 				}
+@@ -1872,6 +1885,10 @@ int loadFromSD(configuration* conf, const char *bootstrapPath) {
+ 				}
+ 			}
+ 
++			if (mpds) {
++				mpdsSortRuns(screenshotPath.c_str(), mpdsDrive);
++			}
++
+ 			cebin = fopen(pageFilePath.c_str(), "r+");
+ 			if (colorTable) {
+ 				u16* igmPals = (u16*)igmText;
+diff --git a/retail/arm9/source/mpds_sessions.cpp b/retail/arm9/source/mpds_sessions.cpp
+new file mode 100644
+index 0000000..27d6bcc
+--- /dev/null
++++ b/retail/arm9/source/mpds_sessions.cpp
+@@ -0,0 +1,92 @@
++// Sorts the Mario Party DS recordings in pending.bin into
++// mpdsrecorder/gtlo/Session N - <date> at <time>/<score> in/replay.mprp
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++#include <time.h>
++#include <dirent.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include "mprp.h"
++
++typedef unsigned int u32e;
++
++static int nextSession(const char* gtlo) {
++	int top = 0;
++	DIR* dir = opendir(gtlo);
++	if (!dir) return 1;
++	struct dirent* e;
++	while ((e = readdir(dir)) != NULL) {
++		if (strncmp(e->d_name, "Session ", 8) == 0) {
++			const int n = atoi(e->d_name + 8);
++			if (n > top) top = n;
++		}
++	}
++	closedir(dir);
++	return top + 1;
++}
++
++void mpdsSortRuns(const char* pending, const char* drive) {
++	static char buffer[0x1000];
++	static const char* months[12] = {"January", "February", "March", "April", "May", "June",
++		"July", "August", "September", "October", "November", "December"};
++	char gtlo[64], session[160], folder[200], path[220];
++
++	FILE* file = fopen(pending, "r+b");
++	if (!file) return;
++
++	u32e info[2] = {0, 0};
++	fseek(file, MPRP_INFO, SEEK_SET);
++	fread(info, 1, sizeof(info), file);
++	const time_t started = (info[0] == MPRP_INFO_MAGIC) ? (time_t)info[1] : time(NULL);
++
++	int number = 0;
++	for (int i = 0; i < MPRP_SLOTS; i++) {
++		u32e header[4] = {0};
++		fseek(file, MPRP_SLOT(i), SEEK_SET);
++		fread(header, 1, sizeof(header), file);
++		if (header[0] != MPRP_MAGIC || header[1] == 0 || header[1] > MPRP_MAX_SAMPLES) continue;
++
++		if (number == 0) {
++			snprintf(gtlo, sizeof(gtlo), "%s/mpdsrecorder/gtlo", drive);
++			mkdir(gtlo, 0777);
++			number = nextSession(gtlo);
++			const struct tm* t = gmtime(&started); // the console clock is already local time
++			snprintf(session, sizeof(session), "%s/Session %d - %d %s %d at %02d.%02d", gtlo, number,
++				t->tm_mday, months[t->tm_mon], t->tm_year + 1900, t->tm_hour, t->tm_min);
++			mkdir(session, 0777);
++		}
++
++		snprintf(folder, sizeof(folder), "%s/%u.%u in", session, header[3] / 10, header[3] % 10);
++		for (int n = 2; access(folder, F_OK) == 0; n++) {
++			snprintf(folder, sizeof(folder), "%s/%u.%u in (%d)", session, header[3] / 10, header[3] % 10, n);
++		}
++		mkdir(folder, 0777);
++		snprintf(path, sizeof(path), "%s/replay.mprp", folder);
++
++		FILE* out = fopen(path, "wb");
++		if (!out) continue;
++		header[2] = number;
++		bool ok = (fwrite(header, 1, sizeof(header), out) == sizeof(header));
++		u32e left = header[1] * MPRP_SAMPLE * 2;
++		fseek(file, MPRP_SLOT(i) + sizeof(header), SEEK_SET);
++		while (ok && left > 0) {
++			const u32e len = left > sizeof(buffer) ? sizeof(buffer) : left;
++			ok = (fread(buffer, 1, len, file) == len) && (fwrite(buffer, 1, len, out) == len);
++			left -= len;
++		}
++		ok = (fclose(out) == 0) && ok;
++
++		if (ok) { // only forget a run once it is safely copied
++			const u32e blank[4] = {0};
++			fseek(file, MPRP_SLOT(i), SEEK_SET);
++			fwrite(blank, 1, sizeof(blank), file);
++		}
++	}
++
++	info[0] = MPRP_INFO_MAGIC;
++	info[1] = (u32e)time(NULL); // when this session started
++	fseek(file, MPRP_INFO, SEEK_SET);
++	fwrite(info, 1, sizeof(info), file);
++	fclose(file);
++}
 diff --git a/retail/cardenginei/arm7/source/cardengine.c b/retail/cardenginei/arm7/source/cardengine.c
-index defdb72..233a1a0 100644
+index defdb72..ff3f3d6 100644
 --- a/retail/cardenginei/arm7/source/cardengine.c
 +++ b/retail/cardenginei/arm7/source/cardengine.c
-@@ -1820,6 +1820,165 @@ void myIrqHandlerFIFO(void) {
+@@ -1820,6 +1820,148 @@ void myIrqHandlerFIFO(void) {
  }
  
  
@@ -13,11 +180,11 @@ index defdb72..233a1a0 100644
 +
 +static u32 mprpState = MPRP_IDLE;
 +static u32 mprpCount = 0;
-+static u32 mprpBest = 0;        // best score saved since the game was launched
 +static u32 mprpSaveSize = 0;    // non-zero while writing
 +static u32 mprpSaveDone = 0;
-+static int mprpSlot = -1;       // this session's slot
-+static u32 mprpHeader[4];       // magic, samples, session, score
++static int mprpSlot = -1;       // this run's slot
++static u32 mprpNext = 0;        // first slot that may be free
++static u32 mprpHeader[4];       // magic, samples, run number, score
 +static u32 mprpLeadHead = 0;    // ring of the frames leading up to the round
 +static u32 mprpLeadCount = 0;
 +
@@ -39,7 +206,7 @@ index defdb72..233a1a0 100644
 +}
 +
 +static u32 mprpTail = 0;        // vblanks since the tally started
-+static bool mprpKept = false;   // this round is the session's best
++static bool mprpKept = false;   // the tally was reached, so the run is being kept
 +static int mprpIndex = -1;      // how far through the press history we are
 +
 +// Every press polled since last vblank, so none are missed or counted twice
@@ -57,7 +224,6 @@ index defdb72..233a1a0 100644
 +static void mprpSave(void) {
 +	mprpHeader[0] = MPRP_MAGIC;
 +	mprpHeader[1] = mprpCount;
-+	mprpHeader[3] = mprpBest;
 +	mprpSaveDone = 0;
 +	mprpSaveSize = 16 + (mprpCount * MPRP_SAMPLE * 2);
 +}
@@ -68,35 +234,18 @@ index defdb72..233a1a0 100644
 +	mprpState = MPRP_DONE;
 +}
 +
-+// Use an empty slot, else the oldest one that does not hold the all-time best
-+static void mprpPickSlot(void) {
-+	static u32 session[MPRP_SLOTS]; // static: the interrupt stack is small
-+	static u32 score[MPRP_SLOTS];
-+	static u32 h[4];
-+	int top = 0;
-+	u32 newest = 0;
-+	for (int i = 0; i < MPRP_SLOTS; i++) {
-+		fileRead((char*)h, &screenshotFile, MPRP_SLOT(i), sizeof(h));
-+		const bool used = (h[0] == MPRP_MAGIC);
-+		session[i] = used ? h[2] : 0;
-+		score[i] = used ? h[3] : 0;
-+		if (score[i] > score[top]) top = i;
-+		if (session[i] > newest) newest = session[i];
-+	}
-+	mprpHeader[2] = newest + 1;
-+	for (int i = 0; i < MPRP_SLOTS; i++) {
-+		if (session[i] == 0) { mprpSlot = i; return; }
-+		if (i != top && (mprpSlot < 0 || session[i] < session[mprpSlot])) mprpSlot = i;
-+	}
-+}
-+
 +// A little each vblank. The old header is cleared first and the new one goes last.
 +static void mprpWrite(void) {
 +	static u32 blank[4];
 +	if (!tryLockMutex(&saveMutex)) return;
 +	driveInitialize();
-+	if (mprpSaveDone == 0) {
-+		if (mprpSlot < 0) mprpPickSlot();
++	if (mprpSlot < 0) { // find a free slot, one per vblank
++		static u32 h[4];
++		fileRead((char*)h, &screenshotFile, MPRP_SLOT(mprpNext), sizeof(h));
++		if (h[0] != MPRP_MAGIC) mprpSlot = mprpNext;
++		else if (++mprpNext >= MPRP_SLOTS) { mprpNext = 0; mprpSaveSize = 0; } // full: relaunch to sort
++		mprpHeader[2] = mprpNext + 1;
++	} else if (mprpSaveDone == 0) {
 +		fileWrite((char*)blank, &screenshotFile, MPRP_SLOT(mprpSlot), sizeof(blank));
 +		mprpSaveDone = 16;
 +	} else if (mprpSaveDone < mprpSaveSize) {
@@ -143,6 +292,7 @@ index defdb72..233a1a0 100644
 +		mprpCount = 0;
 +		mprpTail = 0;
 +		mprpKept = false;
++		mprpSlot = -1; // every run gets its own
 +		mprpSaveSize = 0; // a longer round supersedes anything still being written
 +		const u32 first = (mprpLeadHead + MPRP_LEAD - mprpLeadCount) % MPRP_LEAD;
 +		for (u32 i = 0; i < mprpLeadCount; i++) mprpAppend(mprpLeadAt((first + i) % MPRP_LEAD));
@@ -153,8 +303,8 @@ index defdb72..233a1a0 100644
 +		mprpKeepLead(now);
 +	} else {
 +		mprpAppend(now);
-+		if (now[1] != 0 && mprpTail == 0 && now[2] > mprpBest) {
-+			mprpBest = now[2];
++		if (now[1] != 0 && mprpTail == 0) {
++			mprpHeader[3] = now[2];
 +			mprpKept = true;
 +			mprpSave(); // straight away, in case the console is switched off
 +		}
@@ -168,7 +318,7 @@ index defdb72..233a1a0 100644
  void myIrqHandlerVBlank(void) {
    while (1) {
  	#ifdef DEBUG		
-@@ -1917,6 +2076,10 @@ void myIrqHandlerVBlank(void) {
+@@ -1917,6 +2059,10 @@ void myIrqHandlerVBlank(void) {
  	}
  #endif */
  
@@ -220,10 +370,10 @@ index 24c8b33..e36b9c4 100644
  	if (sharedAddr[4] == 0x57534352) {
 diff --git a/retail/common/include/mprp.h b/retail/common/include/mprp.h
 new file mode 100644
-index 0000000..95503e5
+index 0000000..5e240dd
 --- /dev/null
 +++ b/retail/common/include/mprp.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,24 @@
 +// Replay recorder for Mario Party DS (USA Rev 2) "Get the Lead Out"
 +#ifndef MPRP_H
 +#define MPRP_H
@@ -238,8 +388,13 @@ index 0000000..95503e5
 +#define MPRP_TAIL         1500        // vblanks kept after the results tally starts
 +// 1080Hz mod: the local player's presses for the last 60 pad polls, then the next index
 +#define MPRP_HISTORY      0x02002500
-+// Ten session slots, in the last ten (normally unused) screenshots of screenshots.tar
-+#define MPRP_SLOT(i)      (0x200 + ((40 + (i)) * 0x18400))
-+#define MPRP_SLOTS        10
++// For this game the screenshot file is sdmc:/mpdsrecorder/pending.bin: the usual
++// 50 screenshots, then when the game was launched, then one slot per run. The
++// launcher sorts the runs into folders the next time it starts.
++#define MPRP_INFO         0x4BCC00
++#define MPRP_INFO_MAGIC   0x4953504D  // "MPSI", followed by the launch time
++#define MPRP_SLOT(i)      (0x4BD000 + ((i) * 0x10000))
++#define MPRP_SLOTS        200
++#define MPRP_FILE_SIZE    MPRP_SLOT(MPRP_SLOTS)
 +#define MPRP_LOADED() (*(vu32*)0x0215C260 == 0xE24DD008 && *(vu32*)0x0215C660 == 0x13A0000C && *(vu32*)0x0215D660 == 0x0215EFC0)
 +#endif
